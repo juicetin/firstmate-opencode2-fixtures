@@ -1,0 +1,23 @@
+{
+  "name": "firstmate-opencode2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./.opencode/plugins/firstmate.ts",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/unit/*.test.ts",
+    "test:integration": "node --test tests/integration/*.test.ts"
+  },
+  "dependencies": {
+    "@opencode/client": "2.4.5",
+    "@opencode/plugin": "2.4.5",
+    "@toon-format/toon": "4.4.0",
+    "effect": "4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}
