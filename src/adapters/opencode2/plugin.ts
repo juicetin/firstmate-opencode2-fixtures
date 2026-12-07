@@ -4,6 +4,7 @@ import { Schema } from "effect";
 import { Workers } from "../../domain/workers.ts";
 import type { RuntimeEvent } from "../../ports/agent-runtime.ts";
 import { liaisonInstructions } from "../../prompts/liaison.ts";
+import { setupFleet } from "./fleet.ts";
 import { OpenCode2Runtime } from "./runtime.ts";
 import { OpenCode2Storage, openCodeSerial } from "./storage.ts";
 import { OpenCode2Worktrees } from "./worktrees.ts";
@@ -30,6 +31,9 @@ export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | void>
   const version = /^2\.(\d+)\.(\d+)(?:\+\S+)?$/.exec(ctx.app.version);
   if (!version || Number(version[1]) < 4 || (Number(version[1]) === 4 && Number(version[2]) < 5)) {
     throw new Error("Firstmate requires OpenCode 2.4.5 or a newer compatible OpenCode 2 release.");
+  }
+  if (ctx.options.fleet_directory !== undefined || ctx.options.fleet_liaison_id !== undefined) {
+    return setupFleet(ctx);
   }
   const { id: projectID, canonical: repoRoot } = ctx.location.project;
   const scope = { projectID, repoRoot };

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Plugin } from "@opencode/plugin";
 import type { WorkerRecord } from "../../domain/record.ts";
+import type { Records } from "../../domain/fleet-records.ts";
 import { Serial } from "../../domain/serial.ts";
 import type { StateStore } from "../../ports/state-store.ts";
 
@@ -9,14 +10,48 @@ const server = globalThis as typeof globalThis & { [key: symbol]: Serial | undef
 export const openCodeSerial = server[Symbol.for("firstmate.operation-serial.v1")] ??=
   new Serial();
 
+export class OpenCodeRecords implements Records {
+  private readonly context: Plugin.Context;
+  private readonly prefix: string;
+
+  constructor(context: Plugin.Context, prefix: string) {
+    this.context = context;
+    this.prefix = prefix;
+  }
+
+  async get<T>(key: string) {
+    return await this.context.storage.get(this.prefix + key) as T | undefined;
+  }
+
+  async set<T>(key: string, value: T) {
+    const data = JSON.parse(JSON.stringify(value)) as Parameters<Plugin.Context["storage"]["set"]>[1];
+    await this.context.storage.set(this.prefix + key, data);
+  }
+
+  async remove(key: string) {
+    await this.context.storage.remove(this.prefix + key);
+  }
+
+  async list<T>(prefix: string, limit = Infinity, cursor?: string) {
+    const entries: T[] = [];
+    let after = cursor === undefined ? undefined : this.prefix + prefix + cursor;
+    do {
+      const page = await this.context.storage.scan({ prefix: this.prefix + prefix, after, limit: Math.min(100, limit - entries.length) });
+      entries.push(...page.entries.map(({ value }) => value as T));
+      after = page.next;
+    } while (after && entries.length < limit);
+    return entries;
+  }
+}
+
 export class OpenCode2Storage implements StateStore {
   private readonly prefix: string;
   private readonly context: Plugin.Context;
 
-  constructor(context: Plugin.Context, projectID: string, root: string) {
+  constructor(context: Plugin.Context, projectID: string, root: string, fleet = false) {
     this.context = context;
     const scope = createHash("sha256").update(JSON.stringify([projectID, root])).digest("hex");
-    this.prefix = `registry/v1/${scope}/`;
+    this.prefix = fleet ? `fleet/v1/${scope}/worker/` : `registry/v1/${scope}/`;
   }
 
   async get(id: string): Promise<WorkerRecord | undefined> {

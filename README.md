@@ -1,9 +1,15 @@
 # Firstmate for OpenCode 2
 
-Firstmate gives an OpenCode liaison four tools for delegating work to ordinary child sessions in isolated Git worktrees.
-The liaison receives a completion notice when OpenCode and Git agree that a worker turn has settled.
+Firstmate coordinates Git work through an OpenCode 2.4.5 liaison and native child sessions.
+The [fleet pilot](docs/operator.md) gives one liaison in a neutral directory a project registry, backlog, worker controls, and native decisions.
+The [parity inventory](docs/parity.md) tracks the workflows that still prevent a legacy installation from switching.
 
-## Set up
+## Fleet pilot
+
+Follow the [operator setup](docs/operator.md#configure-one-fleet-liaison) to bind one neutral session and register projects.
+Read the [migration and rollback boundary](docs/operator.md#migration-and-rollback) before giving the pilot responsibility for real work.
+
+## Single-project setup
 
 1. Install OpenCode 2.4.5, Node.js 24 or later, and Git.
    The plugin accepts later stable OpenCode 2 releases; the checked-in acceptance suite pins 2.4.5.
@@ -17,7 +23,7 @@ OpenCode worktrees can live outside the repository directory, so an absolute pac
 
 The plugin discovers the current local OpenCode background service to read active sessions, inboxes, and jobs.
 
-## Operate
+## Operate in single-project mode
 
 - **Spawn:** Give the liaison a task, a lowercase `branch_slug`, and optionally `base_branch` and `model` (`provider/model`).
   It returns the worker's session ID and absolute worktree path after native prompt admission.
@@ -50,7 +56,8 @@ npm test
 npm run test:integration
 ```
 
-The integration command starts its own OpenCode 2.4.5 server on loopback with isolated XDG directories and a local scripted model.
+The integration command starts its own OpenCode 2.4.5 servers on loopback with isolated XDG directories and a local scripted model.
+It drives both the original worker tools and a neutral liaison across two independent Git repositories through the published client.
 Set `FIRSTMATE_TEST_OPENCODE` to use a specific 2.4.5 binary.
 The [CI workflow](.github/workflows/ci.yml) runs typechecking and both suites on pull requests, with OpenCode installed from the pinned CLI package.
 See [architecture](docs/architecture.md) and [API verification](docs/api-verification.md).

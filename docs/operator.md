@@ -1,0 +1,162 @@
+# Operate an OpenCode fleet
+
+The fleet pilot binds one persistent OpenCode liaison to a neutral directory and a registry of explicitly authorized Git projects.
+See the [acceptance inventory](parity.md) for cutover blockers.
+
+## Configure one fleet liaison
+
+1. Use OpenCode 2.4.5 or a newer compatible 2.x release and Node.js 24 or later, and run `npm ci` in the plugin checkout.
+2. Open an OpenCode session in a dedicated absolute directory outside any Git checkout and copy its exact `ses_…` ID.
+3. Configure the plugin in the OpenCode service's global `opencode.json(c)` so the same entry loads at the liaison, registered roots, and their native worktrees.
+
+   ```jsonc
+   {
+     "plugins": [{
+       "package": "/absolute/path/to/firstmate-opencode2",
+       "options": {
+         "fleet_directory": "/absolute/path/to/neutral-directory",
+         "fleet_liaison_id": "ses_yourExactSessionID"
+       }
+     }]
+   }
+   ```
+
+4. Open that same session and select the `liaison` agent with a tool-capable model.
+
+Run one OpenCode service per data directory.
+The fleet ID is tied to the configured native session and absolute neutral path.
+Changing either starts a separate scope; moving the liaison breaks authorization until it returns to the recorded location.
+Keep the configured session and its transcript when disconnecting, updating, or restarting.
+Registered repositories and their local OpenCode configuration must be trusted by the operator who approves them.
+
+## Register and queue work
+
+Ask the liaison to register a named project with its canonical checkout path, base, optional additional allowed bases, branch prefix, capacity, and delivery policy.
+For publishing projects, name the GitHub origin and merge method.
+Review the native form before approving.
+For a clone, give an explicit source equal to the authorized origin and a destination below an existing physical directory.
+Lookup, dispatch and steering use exact IDs.
+
+To rebind a moved checkout, settle or retire its existing workers first and then register the same key with the new path.
+The registry requires the same Git directory identity and OpenCode project ID.
+A replacement clone or a cross-filesystem copy requires its own project key.
+If registration changes delivery authority after a task was filed, record a new task under the current policy.
+
+Capture the operator's intent and scope, project, issue links, dependencies, and any model override before dispatch.
+`fleet_hold` parks a queued item; `fleet_unblock` releases the hold.
+`fleet_dispatch` enforces project capacity and dependencies and returns the exact child ID after admission.
+On a `no-mistakes-prod-only` project, explicitly classify internal work to select `direct-PR`; product or unspecified work stays on `no-mistakes`.
+A weaker delivery mode or wider merge authority needs a reason and a native decision.
+Mark work sensitive when it needs attended landing.
+
+Give `fleet_steer` the exact child ID, text, and a stable key for the message.
+Repeat the same key and bytes if admission was interrupted.
+For a scout, read its retained report and use `fleet_promote` to approve a new ship.
+The scout's native agent is read-only and the plugin retires its worktree after retaining a report from a clean, unchanged checkout.
+Use `fleet_handoff` to open a native form with a settled report; any text you enter is retained as feedback.
+Use `fleet_feedback_ingest` to retain the reviews and line comments of a task's pull request, and `fleet_feedback` for other evidence and its source.
+Pull request text is untrusted external input, so ingesting it only records evidence with its review or comment ID and location.
+`fleet_feedback_route` opens a native form showing the exact text; only your approval sends it to that worker.
+Once the worker record retains an approved prompt, its feedback counts as routed and recovery completes any interrupted delivery.
+Feedback on a scout travels with its report into a promoted ship.
+
+## Review and deliver
+
+Use the task detail in `fleet_status` to inspect its branch, exact HEAD, worktree state, validation receipts, and report or review URL.
+
+- **Local-only:** Use `fleet_land` on the reviewed head.
+  Git must still show the recorded base and a clean, committed, descendant head.
+- **Direct-PR:** Use `fleet_publish` to approve publication of the reviewed head.
+  `fleet_forge` refreshes the actual GitHub review and checks before landing.
+  GitHub rule and check reads require repository permissions; unreadable rules, omitted required checks, drafts, conflicts, and merge queues refuse automatic submission.
+- **No-mistakes:** Use `fleet_validate` to approve a pipeline start for the reviewed head.
+  The external `no-mistakes` installation must already be initialized for the project and run its own validation workers.
+  Review each held gate and use `fleet_validate_answer` to propose its exact approval or fix selection.
+  Findings and guidance appear in the native form; only the operator replies.
+  Use `fleet_validate_resume` to reattach the exact run after a driver failure; the daemon remains the owner.
+  Use `fleet_pipeline` to inspect the exact run or retry attaching its verified publication.
+  If the pipeline advanced the branch, use its guarded custody and synchronization instructions before treating the worktree as ready.
+
+After a failed check or requested change, steer the same worker from review, then approve `fleet_publish` for its new head to update the pull request.
+Scheduled supervision reads each published pull request and alerts the liaison once for a failed check, requested changes, an external merge, or closure without merging.
+Closure also marks the task `closed`.
+
+Publication and landing are separate.
+The UI reports landing only after Git or GitHub confirms the result.
+Successful landing retires the archived, clean worker through OpenCode.
+Standing `yolo` covers only the recorded ship's green in-scope landing.
+Green means at least one successful check with none failing or pending on a pull request.
+For local-only work, register the project with a `validation` command.
+`fleet_land` then runs it with `bash -e -o pipefail` in the clean worker worktree at the exact head and requires exit zero with the head and tree unchanged.
+Commands the worker ran itself never count.
+Anything else asks for attended approval.
+A failed, timed-out or oversized validation run is named in that form and retained in `fleet_ahoy`.
+While a reviewer has requested changes, standing and away authority cannot land; an attended form states it.
+It grants neither publication nor validation decisions and never bypasses GitHub rules.
+If a GitHub integration or required policy is outside the [inventory](parity.md), keep delivery under the existing operator path.
+
+For GitHub projects, dispatch and confirmed landing fast-forward the local base from `origin`; a diverged or dirty base refuses.
+Workers keep the base recorded when they started, so a sibling whose base has since moved needs retirement and a new task.
+
+## Supervise and recover
+
+- **Bearings:** Ask for fleet status across projects and use its cursor to read older tasks.
+  Request the recent decision view with GitHub enrichment explicitly enabled.
+- **Ahoy:** Use `fleet_ahoy` for recent decisions, pending forms, and retained outcomes.
+- **Stow:** Use `fleet_stow` to save a keyed operator or project note and keep a copy of the preceding revision when it changes.
+  Before a reset, `fleet_stow_sweep` returns up to 100 unswept liaison messages with open records and memory.
+  File follow-up work, then complete the sweep with its `through` position, notes and any records left open; repeat while messages remain.
+  Compacted history appears only as OpenCode's compaction summary.
+  A provider compaction hides that history from the sweep; the entry says so and the receipt lists it under `unreadable`.
+  `fleet_memory_import` proposes the list entries of an existing Markdown memory file and reports how many other lines it skips.
+  Operator notes are loaded into the liaison's context.
+- **Quiet:** Approve quiet posture to keep routine successful notices in status rather than in the conversation.
+  Attended decisions stay available.
+- **Away:** Approve away posture to keep routine notices in status and suspend attended publication, validation decisions and registry changes.
+  An optional landing grant must name existing non-sensitive task heads and an expiry within 24 hours, expressed as Unix milliseconds.
+  Expiry ends the grant without changing the saved posture.
+  Return to attended mode with a new native decision.
+
+Open the configured location again after a service restart to activate its plugin and reconcile its recorded transitions.
+Use `fleet_reconcile` to rerun reconciliation after correcting an unavailable project or service.
+Use `fleet_interrupt` for a verified running child.
+Supervision runs every five minutes as an OpenCode automation in a dedicated `Firstmate supervision` session.
+That session's agent can only call the observation tool, and no model turn runs in it.
+Keep OpenCode automations enabled; if scheduling fails, the service log reports it and `fleet_reconcile` still reconciles and returns `supervisionError`.
+A pull request that no longer matches its published head or base alerts the liaison once, because its checks and reviews can no longer be observed.
+The liaison is alerted once for a missing or moved session, a worker idle without a settled turn, or one unsettled for 30 minutes.
+Use `fleet_validate_release` to approve release of validation custody once its run is terminal or was never created.
+The status check must answer, so initialize or restart `no-mistakes` first if it is unavailable.
+Use `fleet_retire` to approve retirement of a clean workspace that will not land.
+It archives the session, keeps the head under `refs/firstmate/retired/`, frees capacity, and does not satisfy dependent tasks.
+A dirty workspace is never removed.
+For a missing unshipped session with no validation owner, use `fleet_recover_worker` to approve reuse of its existing worktree.
+A mismatched archived, moved, dirty, or still-owned workspace stays in place for inspection.
+
+## Migration and rollback
+
+The supported trial is a fresh OpenCode fleet on a separate neutral session and separate OpenCode data directory.
+The legacy Firstmate home, active workers, validation runs, worktrees, remote leads, approvals, and event history stay with their existing owners.
+Complete or park work there before manually filing new work here.
+Copy only explicitly approved project entries and intentional memory notes; there is no state importer or dual writer.
+Never reuse a legacy worker branch or worktree as a new task.
+
+Before upgrading the plugin, settle running workers, answer forms and let validation drives finish.
+Approve `fleet_upgrade_drain`.
+It records each retained task's status, worktree, head and pipeline run, refuses further liaison mutations, and removes the `firstmate-supervision` automation.
+Status reads, forge refreshes and native session events can still record what they observe.
+If the automation cannot be removed, the fleet stays open and the drain can be requested again.
+Save the exact plugin revision and OpenCode configuration, and back up that service's data with the service stopped.
+Validate the new revision against the [pinned integration suite](../README.md#verify) in isolation before using it with existing records.
+Leave the same neutral path, liaison ID, data directory and plugin package identity in place.
+After restarting, `fleet_upgrade_resume` lists every difference from the drained record; approving it reopens the fleet and schedules supervision again.
+To return to the previous revision, drain, restore its files, restart and resume the same way.
+
+To roll back the trial, stop new dispatch and finish, recover, or explicitly hand off its active tasks through their current owners.
+Approve `fleet_upgrade_drain`, then record each task ID, worktree path, head, pending decision and pipeline run before disabling the fleet plugin in the trial configuration.
+Confirm that the `firstmate-supervision` automation is gone before disabling it.
+If the plugin cannot load to drain, pause or delete that automation through OpenCode's automation API.
+Keep the OpenCode data and Git worktrees for recovery.
+Resume legacy intake for new work; do not recreate unfinished OpenCode workers in a legacy task from an inferred status.
+Restoring an older code/data snapshot does not undo a Git ref update, a publication, or a pipeline action.
+Re-read those systems before replaying any operation after restore.

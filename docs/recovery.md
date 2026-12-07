@@ -1,5 +1,8 @@
 # Worker recovery
 
+These steps cover single-project mode.
+For fleet tasks, use the [fleet recovery tools](operator.md#supervise-and-recover).
+
 Start with `worker_status` and the exact session ID.
 The response carries the recorded worktree path and any reconciliation error.
 

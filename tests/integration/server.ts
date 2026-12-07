@@ -1,12 +1,26 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { OpenCode } from "@opencode/client";
-import { Service } from "@opencode/client/service";
+import { fileURLToPath } from "node:url";
+import { connectLocalService } from "../../src/adapters/opencode2/service.ts";
+
+const source = fileURLToPath(new URL("../..", import.meta.url));
+
+export async function copyPlugin(root: string) {
+  const plugin = join(root, "firstmate-plugin");
+  await mkdir(join(plugin, ".opencode", "plugins"), { recursive: true });
+  await Promise.all([
+    cp(join(source, "src"), join(plugin, "src"), { recursive: true }),
+    cp(join(source, "package.json"), join(plugin, "package.json")),
+    cp(join(source, ".opencode", "plugins", "firstmate.ts"), join(plugin, ".opencode", "plugins", "firstmate.ts")),
+    symlink(join(source, "node_modules"), join(plugin, "node_modules"), "dir"),
+  ]);
+  return plugin;
+}
 
 export async function fixture() {
   const root = await mkdtemp(join(process.env.FIRSTMATE_TEST_TMP ?? tmpdir(), "firstmate-"));
@@ -25,11 +39,15 @@ export async function fixture() {
     GIT_COMMITTER_NAME: "Firstmate Fixture",
     GIT_COMMITTER_EMAIL: "firstmate@example.invalid",
   };
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env, encoding: "utf8" }).trim();
+  const gitAt = (directory: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd: directory, env, encoding: "utf8" }).trim();
+  const git = (...args: string[]) => gitAt(repo, ...args);
   git("init", "-b", "main");
   git("commit", "--allow-empty", "-m", "Fixture base");
 
-  async function start(extraEnv?: Record<string, string>) {
+  async function start(extraEnv?: Record<string, string>, directory = repo) {
+    const location = relative(await realpath(root), await realpath(directory));
+    if (!location || location === ".." || location.startsWith(`..${sep}`)) throw new Error("Fixture location is outside its private root.");
     const port = await new Promise<number>((resolve, reject) => {
       const socket = createServer();
       socket.once("error", reject);
@@ -39,6 +57,7 @@ export async function fixture() {
         socket.close((error) => error ? reject(error) : resolve(address.port));
       });
     });
+    if (port === 4096) throw new Error("The integration server cannot use the default OpenCode port.");
     const baseURL = `http://127.0.0.1:${port}`;
     const password = randomBytes(32).toString("base64url");
     const binary = process.env.FIRSTMATE_TEST_OPENCODE ?? "opencode";
@@ -46,8 +65,8 @@ export async function fixture() {
     if (version.trim() !== "opencode v2.4.5") throw new Error(`Expected OpenCode v2.4.5, got ${version}`);
     const args = ["serve", "--service", "--hostname", "127.0.0.1", "--port", String(port), "--log-level", "debug"];
     const server = spawn(binary, args, {
-      cwd: repo,
-      env: { ...env, ...extraEnv, OPENCODE_SERVER_PASSWORD: password },
+      cwd: directory,
+      env: { ...extraEnv, ...env, OPENCODE_SERVER_PASSWORD: password },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let logs = "";
@@ -59,16 +78,12 @@ export async function fixture() {
       await exited;
     };
     try {
-      const client = await eventually(async () => {
-        const endpoint = await Service.discover({ file: join(env.XDG_STATE_HOME, "opencode", "service.json"), version: "2.4.5" });
-        if (!endpoint || endpoint.url !== baseURL) throw new Error("Missing isolated server registration");
-        const client = OpenCode.make({ baseUrl: endpoint.url, headers: Service.headers(endpoint) });
-        const info = await client.server.info();
-        if (info.pid !== server.pid) throw new Error("The listener belongs to a different process");
-        return client;
-      }, 15_000);
+      if (!server.pid) throw new Error("No private server process started.");
+      const owner = { pid: server.pid, version: "2.4.5", url: baseURL };
+      const registration = join(env.XDG_STATE_HOME, "opencode", "service.json");
+      const client = await eventually(() => connectLocalService(owner, registration), 15_000);
       return {
-        client, baseURL, stop,
+        client, baseURL, stop, owner, registration,
         logs: async () => {
           const directories = [env.XDG_DATA_HOME, env.XDG_STATE_HOME].map((home) => join(home, "opencode", "log"));
           const log = await Promise.all(directories.map(async (directory) => {
@@ -84,7 +99,7 @@ export async function fixture() {
       throw new Error(`Isolated server did not start:\n${logs.replaceAll(password, "[redacted]")}`, { cause: error });
     }
   }
-  return { root, repo, env, git, start, dispose: () => rm(root, { recursive: true, force: true }) };
+  return { root, repo, env, git, gitAt, start, dispose: () => rm(root, { recursive: true, force: true }) };
 }
 
 export async function eventually<T>(check: () => Promise<T>, timeout = 8_000): Promise<T> {

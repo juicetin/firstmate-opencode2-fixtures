@@ -2,13 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import type { OpenCodeClient, SessionMessageInfo } from "@opencode/client";
 import { modelFixture } from "./model.ts";
-import { eventually, fixture } from "./server.ts";
-
-const plugin = fileURLToPath(new URL("../..", import.meta.url));
+import { copyPlugin, eventually, fixture } from "./server.ts";
 const model = { providerID: "fixture", id: "fixture" };
 
 function texts(messages: SessionMessageInfo[]) {
@@ -50,6 +47,7 @@ test("isolated OpenCode liaison coordinates two workers across jobs, compaction 
   let server: Awaited<ReturnType<typeof lab.start>> | undefined;
   t.after(async () => { await server?.stop(); await provider.stop(); await lab.dispose(); });
   const config = join(lab.env.XDG_CONFIG_HOME, "opencode");
+  const plugin = await copyPlugin(lab.root);
   const probe = join(lab.root, "idle.ndjson");
   await mkdir(join(config, "plugins"), { recursive: true });
   await writeFile(join(config, "plugins", "fixture-idle.js"), `

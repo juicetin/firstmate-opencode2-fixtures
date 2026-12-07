@@ -19,6 +19,8 @@ export interface LandingPlan {
   baseHead: string;
   workerHead: string;
   resultHead: string;
+  review?: { url: string; method: "merge" | "squash" | "rebase"; acknowledgedChanges?: boolean };
+  previous?: LandingReceipt;
 }
 
 export interface LandingReceipt {
@@ -26,14 +28,37 @@ export interface LandingReceipt {
   prURL?: string;
 }
 
+export interface ForgeReview {
+  url: string;
+  head: string;
+  mergedHead?: string;
+  draft: boolean;
+  open: boolean;
+  mergeable: boolean;
+  state: string;
+  checks: { name: string; result: string; producer?: number }[];
+  blockers: string[];
+  changesRequested?: boolean;
+}
+
+export type ValidationResult = "passed" | "failed" | "timed out" | "exceeded the output limit" | "changed the head or worktree";
+
+export class ReviewMismatchError extends Error {}
+
 export interface WorkspaceProvider {
   defaultBranch(): Promise<string | undefined>;
   baseHead(branch: string): Promise<string>;
   create(slug: string, branch: string, baseHead: string): Promise<WorkspaceIdentity>;
   find(slug: string, branch: string, baseHead: string): Promise<WorkspaceIdentity | undefined>;
+  identify?(directory: string): Promise<WorkspaceIdentity | undefined>;
   inspect(directory: string, baseHead: string): Promise<WorkspaceState | undefined>;
   plan(input: Omit<LandingPlan, "resultHead">): Promise<LandingPlan>;
   land(plan: LandingPlan): Promise<LandingReceipt>;
   landed(plan: LandingPlan): Promise<LandingReceipt | undefined>;
+  review?(plan: LandingPlan): Promise<ForgeReview>;
+  validate?(directory: string, command: string): Promise<ValidationResult>;
+  comments?(plan: LandingPlan): Promise<{ id: string; source: string; text: string }[]>;
+  sync?(branch: string): Promise<void>;
+  preserve?(slug: string, head: string): Promise<void>;
   remove(directory: string): Promise<void>;
 }

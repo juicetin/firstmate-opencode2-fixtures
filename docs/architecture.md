@@ -1,8 +1,11 @@
 # Architecture
 
-The server plugin registers a liaison profile, four tools, and native session hooks.
-Only a root `liaison` session at the canonical checkout may call the worker tools.
-The worker's ordinary `build` session has its own native transcript and runs at the recorded worktree location.
+Fleet mode binds a single root `liaison` session at a neutral location.
+`src/domain/fleet.ts` owns project policy, task intake, correlated forms, posture, and validation-run custody.
+It selects `Workers` using the exact authorized project's native ID and canonical checkout.
+Single-project mode still exposes the four original tools to a root `liaison` at the canonical checkout.
+A worker session has its own native transcript and runs at the recorded worktree location.
+Ships and single-project workers use the ordinary `build` agent; fleet scouts use the read-only `firstmate-scout` agent.
 
 ## Ownership
 
@@ -28,9 +31,8 @@ Successful completion is keyed by the worker's final assistant message rather th
 A recorded failed or interrupted turn leaves the worker paused and sends its observed outcome to the liaison.
 The native prompt ID for the parent wake combines the worker and completion IDs, so repeating an admission cannot enqueue another wake for that turn.
 
-The liaison's model writes a short prose summary from the task, the worker's final report, and the recorded evidence.
-That prose is unverified; the notice keeps deterministic branch, HEAD, changed files, commits, validation receipts, and caveats in a separate evidence block.
-If generation fails or returns nothing, the plugin uses a deterministic summary.
+Fleet notices carry the worker's report with deterministic branch, HEAD, changed files, commits, validation receipts, and caveats.
+Single-project notices can add liaison-model prose, with a deterministic fallback.
 The notice is stored before it is sent, so a retry admits identical text.
 
 Compaction adds a small table scoped to the owning liaison session.
@@ -38,15 +40,36 @@ The table omits task prompts and worker transcripts.
 
 ## Persistence and landing
 
-The registry uses one schema-versioned OpenCode plugin-storage record per worker and scopes keys to the project and canonical checkout.
+The worker registry uses one schema-versioned OpenCode plugin-storage record per worker.
+Single-project keys use the project and canonical checkout; fleet keys use the configured liaison ID and neutral location.
 Revision comparisons and a service-process serializer protect transitions from concurrent tool calls, events, and location reloads.
 Run a single OpenCode service for a given OpenCode data directory; native storage has no cross-process compare-and-set method.
 
 Landing records the exact operation before changing a local ref or submitting a PR.
-A local landing counts as applied while the base contains the recorded result commit; a PR landing counts as applied when a matching PR exists in any state.
-When the result check proves neither, the plugin drops the record and returns the worker to `complete`.
+A local landing counts as applied while the base contains the recorded result commit; a single-project PR landing counts as applied when a matching PR exists in any state.
+A fleet pull-request landing counts as applied only when GitHub reports the matching PR merged.
+When the result check cannot confirm the landing, the plugin drops the record and returns the worker to `complete`, or to `review` for a fleet pull request.
 A check that cannot run keeps the record.
 Before cleanup, the plugin verifies the resulting ref or PR, the child identity, and the worker's clean reviewed head.
 A local squash uses the worker tree and recorded base as the single parent, so Git can fast-forward to the new commit.
 An unchecked-out target ref uses Git's expected-old-value update; a target checked out in the canonical checkout uses Git's `--ff-only` merge so the index and working tree stay in sync.
 Avoid concurrent manual Git operations on the target checkout while landing.
+
+## Fleet boundaries
+
+Fleet storage holds project bindings, queued tasks, approvals, feedback, memory, and validation receipts; OpenCode owns the actual sessions and forms.
+An exact task ID doubles as its reserved native session ID.
+OpenCode 2.4.5 initially places a new child in its parent's location, so Firstmate moves it and verifies project, worktree and parent before admitting input.
+An interrupted create resumes from the reserved record.
+A scout report is retained before its unchanged workspace is retired.
+
+Fleet status reads a bounded page of task records and their worker records without refreshing worktrees or requesting model output.
+The liaison plugin's OpenCode event subscription drives reconciliation while it is loaded, and an OpenCode automation runs [scheduled supervision](operator.md#supervise-and-recover).
+Startup and explicit reconciliation reread persisted decisions and native state.
+The plugin stores notices before replay boundaries and uses stable native message IDs, so rereading an outcome does not start a second notice for that turn.
+
+Git handles ref and ancestry proof.
+The GitHub adapter uses the existing `gh-axi` transport and binds a direct merge to the verified pull head.
+GitHub's synchronous endpoint does not bind the base in that request, so the adapter rereads the base and review before submission and confirms the result afterward.
+The no-mistakes adapter uses its existing AXI CLI, stores exact gates and outcomes, and reattaches to the daemon after an interrupted drive.
+These external adapters do not introduce a fleet polling service.

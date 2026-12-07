@@ -1,9 +1,9 @@
-import { ClientError, OpenCode, isSessionNotFoundError } from "@opencode/client";
+import { ClientError, isSessionNotFoundError } from "@opencode/client";
 import type { OpenCodeClient, SessionInfo, SessionMessageInfo } from "@opencode/client";
-import { Service } from "@opencode/client/service";
 import type { Plugin } from "@opencode/plugin";
 import type { AgentRuntime, RuntimeEvent, SessionIdentity, SessionState } from "../../ports/agent-runtime.ts";
 import type { StateStore } from "../../ports/state-store.ts";
+import { connectLocalService } from "./service.ts";
 
 const validationCommand = /\b(?:test|tests|pytest|vitest|typecheck|tsc|lint|eslint|check|verify|shellcheck)\b/;
 const server = globalThis as typeof globalThis & { [key: symbol]: Map<string, string[]> | undefined };
@@ -65,18 +65,30 @@ export class OpenCode2Runtime implements AgentRuntime {
   }
 
   async createWorker(input: Parameters<AgentRuntime["createWorker"]>[0]) {
+    const parent = await this.ctx.session.get({ sessionID: input.parentID });
     let child = await this.nativeSession(input.id) ?? await this.ctx.session.create({
       id: input.id, parentID: input.parentID, location: { directory: input.directory },
-      title: input.title, agent: "build", model: input.model,
+      title: input.title, agent: input.scout ? "firstmate-scout" : "build", model: input.model,
+      ...(input.scout ? {
+        permissions: [
+          { action: "*", resource: "*", effect: "deny" },
+          ...["read", "grep", "glob"].map((action) => ({ action, resource: "*", effect: "allow" as const })),
+        ],
+      } : {}),
     });
-    if (child.parentID !== input.parentID || child.projectID !== this.ctx.location.project.id || child.time.archived !== undefined) {
+    if (child.parentID !== input.parentID || child.time.archived !== undefined) {
       throw new Error("OpenCode child identity does not match the recorded worker.");
     }
-    if (child.location.directory !== input.directory && child.location.directory === this.ctx.location.project.canonical) {
+    if (child.location.directory !== input.directory && child.location.directory === parent.location.directory &&
+      child.projectID === parent.projectID) {
       // 2.4.5 inherits the parent Location when a parentID is supplied.
       await this.ctx.session.move({ sessionID: child.id, directory: input.directory });
       await this.ctx.session.wait({ sessionID: child.id }, { signal: AbortSignal.timeout(10_000) });
       child = await this.ctx.session.get({ sessionID: child.id });
+    }
+    if (child.projectID !== input.projectID || child.location.directory !== input.directory ||
+      child.parentID !== input.parentID || child.time.archived !== undefined) {
+      throw new Error("OpenCode child move did not retain the expected project, worktree and parent.");
     }
     return identity(child);
   }
@@ -128,7 +140,7 @@ export class OpenCode2Runtime implements AgentRuntime {
         before.time.busy !== after.time.busy || before.time.idle !== after.time.idle,
       idleAt: after.time.idle ?? finalIdle?.time.created, outcome: after.outcome, turnID,
       background: [...new Set(background)], pending, cancelledNotice: inboxes[0]?.find(cancelled)?.id, validation: validation(turnMessages),
-      report: finalAssistant?.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n").slice(-4_000),
+      report: finalAssistant?.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"),
     };
   }
 
@@ -142,10 +154,29 @@ export class OpenCode2Runtime implements AgentRuntime {
     return (await this.ctx.experimental.generate.text({ model, prompt }, { signal: AbortSignal.timeout(12_000) })).text;
   }
 
+  async transcript(id: string) {
+    type Entry = { id: string; role: "user" | "assistant" | "compaction"; text: string; opaque?: boolean };
+    return (await this.ctx.session.context({ sessionID: id })).flatMap((message): Entry[] => {
+      if (message.type === "user") return [{ id: message.id, role: "user", text: message.text }];
+      if (message.type === "compaction" && message.status === "completed") {
+        if (!message.native) return [{ id: message.id, role: "compaction", text: message.summary }];
+        const marker = "[Provider compaction: the earlier detail cannot be read by this sweep and has not been swept.]";
+        return [{ id: message.id, role: "compaction", opaque: true, text: [marker, message.summary].filter(Boolean).join("\n") }];
+      }
+      if (message.type !== "assistant") return [];
+      const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+      return text ? [{ id: message.id, role: "assistant", text }] : [];
+    });
+  }
+
   async archive(id: string) {
     await this.ctx.session.update({ sessionID: id, archived: true });
     if (!(await this.ctx.session.get({ sessionID: id })).time.archived) throw new Error("OpenCode did not archive the worker.");
     idleHints.delete(id);
+  }
+
+  async interrupt(sessionID: string) {
+    return (await this.ctx.session.interrupt({ sessionID, resume: false })).interrupted;
   }
 
   idleHook(dispatch: (event: RuntimeEvent) => void) {
@@ -206,18 +237,6 @@ export class OpenCode2Runtime implements AgentRuntime {
   }
 
   private async connect() {
-    const endpoint = await Service.discover({ version: this.ctx.app.version });
-    if (!endpoint) throw new Error("Cannot locate this OpenCode service for background inspection.");
-    const url = new URL(endpoint.url);
-    if (url.protocol !== "http:" || !["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) ||
-      url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-      throw new Error("Background inspection requires a local OpenCode service URL.");
-    }
-    const client = OpenCode.make({ baseUrl: url.origin, headers: Service.headers(endpoint) });
-    const info = await client.server.info({ signal: AbortSignal.timeout(5_000) });
-    if (info.version !== this.ctx.app.version || info.pid !== process.pid) {
-      throw new Error("Background inspection endpoint is not this OpenCode server.");
-    }
-    return client;
+    return connectLocalService({ version: this.ctx.app.version, pid: process.pid });
   }
 }

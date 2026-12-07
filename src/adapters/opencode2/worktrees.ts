@@ -1,9 +1,9 @@
 import type { Plugin } from "@opencode/plugin";
 import { lstat } from "node:fs/promises";
 import { basename } from "node:path";
-import type { LandingPlan, WorkspaceProvider, WorkspaceState } from "../../ports/workspace-provider.ts";
-import { exitCode, git, gitBoolean } from "./git.ts";
-import { findPull, openPull } from "./github.ts";
+import type { LandingPlan, ValidationResult, WorkspaceProvider, WorkspaceState } from "../../ports/workspace-provider.ts";
+import { command, exitCode, git, gitBoolean } from "./git.ts";
+import { findPull, mergedPull, mergePull, openPull, readComments, readReview } from "./github.ts";
 
 const fields = (output: string) => output.split("\0").filter(Boolean);
 type WorkspaceContext = {
@@ -18,12 +18,16 @@ export class OpenCode2Worktrees implements WorkspaceProvider {
   private readonly ctx: WorkspaceContext;
 
   private readonly crossLocationClient?: () => Promise<StatusClient>;
+  private readonly origin?: string;
+  private readonly upstream?: string;
 
-  constructor(ctx: WorkspaceContext, scope: { repoRoot: string; projectID: string }, crossLocationClient?: () => Promise<StatusClient>) {
+  constructor(ctx: WorkspaceContext, scope: { repoRoot: string; projectID: string; origin?: string; upstream?: string }, crossLocationClient?: () => Promise<StatusClient>) {
     this.ctx = ctx;
     this.root = scope.repoRoot;
     this.projectID = scope.projectID;
     this.crossLocationClient = crossLocationClient;
+    this.origin = scope.origin;
+    this.upstream = scope.upstream;
   }
 
   async defaultBranch() {
@@ -56,20 +60,7 @@ export class OpenCode2Worktrees implements WorkspaceProvider {
   }
 
   async inspect(directory: string, baseHead: string): Promise<WorkspaceState | undefined> {
-    const inventory = await this.ctx.worktree.list({ projectID: this.projectID });
-    const registered = inventory.some((entry) => entry.directory === directory && entry.strategy === "git");
-    try {
-      if (!(await lstat(directory)).isDirectory()) throw new Error("Recorded worktree is no longer a directory.");
-    } catch (error) {
-      if (exitCode(error) === "ENOENT") {
-        if (registered) throw new Error("Worktree is missing but OpenCode still lists it.");
-        return;
-      }
-      throw error;
-    }
-    if (!registered) {
-      throw new Error("Recorded path exists without a matching native Git worktree registration.");
-    }
+    if (!await this.registered(directory)) return;
     const [status, branch, head, porcelain, paths, count, commits, descendsFromBase] = await Promise.all([
       this.workingStatus(directory),
       git(directory, "branch", "--show-current"),
@@ -91,19 +82,93 @@ export class OpenCode2Worktrees implements WorkspaceProvider {
     };
   }
 
+  async identify(directory: string) {
+    if (!await this.registered(directory)) return;
+    const [branch, common, top] = (await git(directory, "rev-parse", "--abbrev-ref", "HEAD",
+      "--path-format=absolute", "--git-common-dir", "--show-toplevel")).trimEnd().split("\n");
+    const expected = (await git(this.root, "rev-parse", "--path-format=absolute", "--git-common-dir")).trimEnd();
+    if (common !== expected || top !== directory) throw new Error("Worker directory belongs to another Git checkout.");
+    return { directory, branch: branch ?? "" };
+  }
+
+  private async registered(directory: string) {
+    if (directory === this.root) throw new Error("Refusing to inspect the canonical checkout as a worker.");
+    const inventory = await this.ctx.worktree.list({ projectID: this.projectID });
+    const registered = inventory.some((entry) => entry.directory === directory && entry.strategy === "git");
+    try {
+      if (!(await lstat(directory)).isDirectory()) throw new Error("Recorded worktree is no longer a directory.");
+    } catch (error) {
+      if (exitCode(error) === "ENOENT") {
+        if (registered) throw new Error("Worktree is missing but OpenCode still lists it.");
+        return;
+      }
+      throw error;
+    }
+    if (!registered) {
+      throw new Error("Recorded path exists without a matching native Git worktree registration.");
+    }
+    return true;
+  }
+
   async plan(input: Omit<LandingPlan, "resultHead">): Promise<LandingPlan> {
     const resultHead = input.strategy === "squash"
       ? (await git(this.root, "commit-tree", `${input.workerHead}^{tree}`, "-p", input.baseHead, "-m", `Firstmate: ${input.branch}`)).trim()
       : input.workerHead;
     const plan = { ...input, resultHead };
-    if (plan.strategy === "pr") await findPull(this.root, plan);
+    if (plan.strategy === "pr" && !plan.review && !plan.previous) await findPull(this.root, plan, this.origin);
     return plan;
   }
 
   async land(plan: LandingPlan) {
-    if (await this.baseHead(plan.baseBranch) !== plan.baseHead) throw new Error("Landing target moved.");
-    if (plan.strategy === "pr") return openPull(this.root, plan);
-    const ref = `refs/heads/${plan.baseBranch}`;
+    if (plan.review) return mergePull(this.root, plan, this.githubOrigin());
+    if (!plan.previous && await this.baseHead(plan.baseBranch) !== plan.baseHead) throw new Error("Landing target moved.");
+    if (plan.strategy === "pr") return openPull(this.root, plan, this.origin);
+    await this.advance(plan.baseBranch, plan.baseHead, plan.resultHead, `Firstmate: ${plan.branch}`);
+    const result = await this.landed(plan);
+    if (!result) throw new Error("Local Git did not retain the expected landing commit.");
+    return result;
+  }
+
+  async validate(directory: string, script: string): Promise<ValidationResult> {
+    if (!await this.registered(directory)) return "failed";
+    try {
+      await command(directory, "bash", ["-e", "-o", "pipefail", "-c", script], 30 * 60 * 1_000);
+      return "passed";
+    } catch (error) {
+      if (exitCode(error) === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "exceeded the output limit";
+      return typeof error === "object" && error !== null && "killed" in error && error.killed ? "timed out" : "failed";
+    }
+  }
+
+  comments(plan: LandingPlan) {
+    return readComments(this.root, plan, this.githubOrigin());
+  }
+
+  async sync(branch: string) {
+    if (!this.upstream) return;
+    const local = await this.baseHead(branch);
+    const urls = await Promise.all([
+      git(this.root, "remote", "get-url", "--all", "origin"), git(this.root, "remote", "get-url", "--push", "--all", "origin"),
+    ]);
+    if (urls.some((url) => url.trimEnd() !== this.upstream)) {
+      throw new Error("Effective GitHub origin differs from the accepted project policy.");
+    }
+    const tracked = `refs/remotes/origin/${branch}`;
+    await command(this.root, "git", ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:${tracked}`], 10 * 60 * 1_000);
+    const remote = (await git(this.root, "rev-parse", "--verify", `${tracked}^{commit}`)).trim();
+    if (await gitBoolean(this.root, "merge-base", "--is-ancestor", remote, local)) return;
+    if (!await gitBoolean(this.root, "merge-base", "--is-ancestor", local, remote)) {
+      throw new Error(`Local ${branch} diverged from origin; reconcile it before dispatching.`);
+    }
+    await this.advance(branch, local, remote, "Firstmate: sync base");
+  }
+
+  async preserve(slug: string, head: string) {
+    await git(this.root, "update-ref", `refs/firstmate/retired/${slug}`, head);
+  }
+
+  private async advance(branch: string, from: string, to: string, message: string) {
+    const ref = `refs/heads/${branch}`;
     const checkouts = (await git(this.root, "worktree", "list", "--porcelain", "-z")).split("\0\0");
     const checkedOut = checkouts.find((entry) => fields(entry).includes(`branch ${ref}`));
     if (checkedOut) {
@@ -111,22 +176,29 @@ export class OpenCode2Worktrees implements WorkspaceProvider {
       if (current !== this.root) throw new Error("Landing target is checked out in another worktree.");
       const porcelain = await git(this.root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none");
       if (porcelain) throw new Error("Canonical checkout is dirty.");
-      if ((await git(this.root, "branch", "--show-current")).trim() !== plan.baseBranch ||
-        await this.baseHead(plan.baseBranch) !== plan.baseHead) throw new Error("Canonical checkout moved.");
-      await git(this.root, "merge", "--ff-only", plan.resultHead);
+      if ((await git(this.root, "branch", "--show-current")).trim() !== branch ||
+        await this.baseHead(branch) !== from) throw new Error("Canonical checkout moved.");
+      await git(this.root, "merge", "--ff-only", to);
     } else {
-      await git(this.root, "update-ref", "-m", `Firstmate: ${plan.branch}`, ref, plan.resultHead, plan.baseHead);
+      await git(this.root, "update-ref", "-m", message, ref, to, from);
     }
-    const result = await this.landed(plan);
-    if (!result) throw new Error("Local Git did not retain the expected landing commit.");
-    return result;
   }
 
   async landed(plan: LandingPlan) {
-    if (plan.strategy === "pr") return findPull(this.root, plan);
+    if (plan.review) return mergedPull(this.root, plan, this.githubOrigin());
+    if (plan.strategy === "pr") return findPull(this.root, plan, this.origin);
     const base = await this.baseHead(plan.baseBranch);
     return await gitBoolean(this.root, "merge-base", "--is-ancestor", plan.resultHead, base)
       ? { head: plan.resultHead } : undefined;
+  }
+
+  review(plan: LandingPlan) {
+    return readReview(this.root, plan, this.githubOrigin());
+  }
+
+  private githubOrigin() {
+    if (!this.origin) throw new Error("No authorized GitHub origin was supplied.");
+    return this.origin;
   }
 
   async remove(directory: string) {

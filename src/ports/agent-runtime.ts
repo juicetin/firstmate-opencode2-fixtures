@@ -1,6 +1,7 @@
 export interface ModelSelection {
   providerID: string;
   id: string;
+  variant?: string;
 }
 
 export interface SessionIdentity {
@@ -39,9 +40,13 @@ export interface AgentRuntime {
     parentID: string;
     directory: string;
     title: string;
+    projectID: string;
+    scout?: boolean;
     model?: ModelSelection;
   }): Promise<SessionIdentity>;
   prompt(id: string, messageID: string, text: string, delivery: "steer" | "queue"): Promise<number>;
   summarize(id: string, prompt: string): Promise<string>;
   archive(id: string): Promise<void>;
+  transcript?(id: string): Promise<{ id: string; role: "user" | "assistant" | "compaction"; text: string; opaque?: boolean }[]>;
+  interrupt?(id: string): Promise<boolean>;
 }

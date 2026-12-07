@@ -1,0 +1,526 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { OpenCode2Runtime } from "../../src/adapters/opencode2/runtime.ts";
+import { Fleet } from "../../src/domain/fleet.ts";
+import type { PipelineRun, Project, Records, Task, TaskInput } from "../../src/domain/fleet-records.ts";
+import type { WorkerRecord } from "../../src/domain/record.ts";
+import { Serial } from "../../src/domain/serial.ts";
+import { Workers } from "../../src/domain/workers.ts";
+import type { AgentRuntime, SessionState } from "../../src/ports/agent-runtime.ts";
+import type { StateStore } from "../../src/ports/state-store.ts";
+import { ReviewMismatchError } from "../../src/ports/workspace-provider.ts";
+import type { ForgeReview, LandingReceipt, WorkspaceProvider, WorkspaceState } from "../../src/ports/workspace-provider.ts";
+
+const parentID = "ses_liaison";
+
+function harness(policy: Partial<Project> = {}) {
+  const data = new Map<string, unknown>();
+  const records: Records = {
+    async get<T>(key: string) { return structuredClone(data.get(key)) as T | undefined; },
+    async set(key, value) { data.set(key, JSON.parse(JSON.stringify(value))); },
+    async remove(key) { data.delete(key); },
+    async list<T>(prefix: string, limit = Infinity) {
+      return [...data].filter(([key]) => key.startsWith(prefix)).sort().slice(0, limit).map(([, value]) => structuredClone(value) as T);
+    },
+  };
+  const rows = new Map<string, WorkerRecord>();
+  const store: StateStore = {
+    async get(id) { return structuredClone(rows.get(id)); },
+    async list() { return [...rows.values()].map((row) => structuredClone(row)); },
+    async compareAndSet(id, expected, row) {
+      if (rows.get(id)?.revision !== expected) return false;
+      rows.set(id, structuredClone(row));
+      return true;
+    },
+  };
+  const project: Project = {
+    key: "app", root: "/app", base: "main", capacity: 1, mode: "local-only", forge: "none", yolo: false,
+    projectID: "app-project", lineage: "lineage", ...policy,
+  };
+  data.set("projects/app", project);
+  const base: SessionState = {
+    id: parentID, projectID: "neutral", directory: "/neutral", agent: "liaison", archived: false,
+    busy: false, background: [], pending: [], validation: [],
+  };
+  const sessions = new Map<string, SessionState>([[parentID, base]]);
+  const trees = new Map<string, WorkspaceState>();
+  const inbox = new Map<string, { id: string; text: string }>();
+  const preserved: string[] = [];
+  const state = {
+    offline: false, run: undefined as PipelineRun | undefined, review: undefined as ForgeReview | undefined,
+    published: undefined as LandingReceipt | undefined, passes: false, validated: [] as string[],
+    moved: false, scheduled: true, unschedulable: false, rejected: 0, files: new Map<string, string>(),
+    messages: [] as { id: string; role: "user" | "assistant" | "compaction"; text: string; opaque?: boolean }[],
+  };
+  const runtime: AgentRuntime = {
+    async session(id) { return sessions.get(id); },
+    async inspect(id) { return sessions.get(id); },
+    async workerFor() { return undefined; },
+    async createWorker({ id, directory, scout, projectID }) {
+      const child = { ...base, id, parentID, directory, projectID, agent: scout ? "firstmate-scout" : "build" };
+      sessions.set(id, child);
+      return child;
+    },
+    async prompt(id, messageID, text) {
+      if (id === parentID && state.offline) throw new Error("liaison unavailable");
+      if (id !== parentID && state.rejected) {
+        state.rejected--;
+        throw new Error("admission failed");
+      }
+      inbox.set(`${id}:${messageID}`, { id, text });
+      return Date.now();
+    },
+    async summarize() { return ""; },
+    async archive(id) { sessions.get(id)!.archived = true; },
+    async transcript() { return state.messages; },
+  };
+  const workspaces: WorkspaceProvider = {
+    async defaultBranch() { return "main"; },
+    async baseHead() { return "base"; },
+    async create(slug, branch, head) {
+      const tree = { directory: `/trees/${slug}`, branch, head, clean: true, changedFiles: [], commitCount: 0, commits: [], descendsFromBase: true };
+      trees.set(tree.directory, tree);
+      return tree;
+    },
+    async find() { return undefined; },
+    async inspect(directory) { return structuredClone(trees.get(directory)); },
+    async plan(input) { return { ...input, resultHead: input.workerHead }; },
+    async land(plan) {
+      state.published = { head: plan.workerHead, prURL: plan.strategy === "pr" ? "https://github.com/a/b/pull/1" : undefined };
+      return state.published;
+    },
+    async landed() { return state.published; },
+    async review() {
+      if (state.moved) throw new ReviewMismatchError("moved");
+      return state.review!;
+    },
+    async comments() {
+      return [1, 2].map((line) => ({ id: `comment:${line}`, source: `GitHub comment ${line} by a on f:${line}`, text: "Handle the empty case." }));
+    },
+    async preserve(_, head) { preserved.push(head); },
+    async validate(directory, command) {
+      state.validated.push(`${command}@${trees.get(directory)!.head}`);
+      return state.passes ? "passed" : "failed";
+    },
+    async remove(directory) { trees.delete(directory); },
+  };
+  const serial = new Serial();
+  const answers = new Map<string, "approve" | "decline" | { feedback: string }>();
+  const fleet: Fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, {
+    async lineage() { return project.lineage; },
+    async project() { return project; },
+    async clone() {},
+    async form(decision) { return answers.get(decision.id) ?? "pending"; },
+    workers: () => new Workers({ projectID: project.projectID, repoRoot: project.root }, runtime, workspaces, store, serial, fleet),
+    async pipeline() { return state.run!; },
+    async latestRun() { return state.run; },
+    async drivePipeline() { throw new Error("no-mistakes is not initialized"); },
+    async readMemory(path) { return state.files.get(path)!; },
+    async supervision(active) {
+      if (state.unschedulable) throw new Error("automation unavailable");
+      state.scheduled = active;
+    },
+  });
+  const approve = async (proposal: unknown) => {
+    const { id } = proposal as { id: string };
+    answers.set(id, "approve");
+    return (await fleet.decision(parentID, id))!;
+  };
+  const intake = async (input: Partial<TaskInput> = {}) => await fleet.intake(parentID, {
+    slug: "work", project: "app", kind: "ship", intent: "Do the work.", authority: "Operator.", ...input,
+  }) as Task;
+  const settle = async (id: string, change: Partial<SessionState> = {}, commits = 1) => {
+    const child = sessions.get(id)!;
+    Object.assign(child, { outcome: "succeeded", turnID: `turn-${id}`, idleAt: Date.now() + 1, ...change });
+    Object.assign(trees.get(child.directory)!, commits ? { head: `head-${child.turnID}`, commitCount: commits } : {});
+    await fleet.event({ sessionID: id, id: "idle" });
+    return rows.get(id)!;
+  };
+  const start = async (input: Partial<TaskInput> = {}) => {
+    const task = await intake(input);
+    await fleet.dispatch(parentID, task.id);
+    return task.id;
+  };
+  const notices = (marker: string) => [...inbox.values()].filter(({ id, text }) => id === parentID && text.includes(marker));
+  const answer = async (proposal: unknown, reply: { feedback: string }) => {
+    const { id } = proposal as { id: string };
+    answers.set(id, reply);
+    return (await fleet.decision(parentID, id))!;
+  };
+  return { fleet, data, rows, sessions, trees, inbox, preserved, state, approve, answer, intake, settle, start, notices };
+}
+
+test("standing yolo lands only with a passing declared command at the exact head or a successful check", async () => {
+  const history = ["npm test || true: exit 0", "npm test | tail: exit 0", "git diff --check: exit 0", "grep -r test .: exit 0"];
+  for (const [validation, passes] of [[undefined, true], ["npm test", false], ["npm test", true]] as const) {
+    const lab = harness({ yolo: true, validation });
+    lab.state.passes = passes;
+    const id = await lab.start();
+    await lab.settle(id, { validation: history });
+    const head = (await lab.settle(id, { turnID: "after-edit" })).completion!.workspace.head;
+    const result = await lab.fleet.land(parentID, id, head);
+    assert.equal(result.state, validation && passes ? "applied" : "pending");
+    assert.deepEqual(lab.state.validated, validation ? [`npm test@${head}`] : []);
+    assert.deepEqual((result.operation as { validation?: unknown }).validation,
+      validation ? { command: validation, result: passes ? "passed" : "failed" } : undefined);
+    const ahoy = await lab.fleet.history(parentID);
+    assert.deepEqual((ahoy.recent[0]!.operation as { validation?: unknown }).validation,
+      (result.operation as { validation?: unknown }).validation);
+  }
+  for (const checks of [[], [{ name: "ci", result: "success" }]]) {
+    const lab = harness({ yolo: true, mode: "direct-PR", forge: "github" });
+    const id = await lab.start();
+    const head = (await lab.settle(id)).completion!.workspace.head;
+    await lab.approve(await lab.fleet.publish(parentID, id, head));
+    lab.state.review = { url: "https://github.com/a/b/pull/1", head, draft: false, open: true, mergeable: true, state: "clean", checks, blockers: [] };
+    assert.equal((await lab.fleet.land(parentID, id, head)).state, checks.length ? "applied" : "pending");
+  }
+});
+
+test("review feedback returns to the worker, republishes, and a closed pull request is terminal until retired", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const id = await lab.start();
+  const first = (await lab.settle(id)).completion!.workspace.head;
+  await lab.approve(await lab.fleet.publish(parentID, id, first));
+  await lab.fleet.steer(parentID, id, "ci-fix", "Fix the failed check.");
+  assert.equal(lab.rows.get(id)!.status, "running");
+  const second = (await lab.settle(id, { turnID: "fixed" })).completion!.workspace.head;
+  assert.equal((await lab.approve(await lab.fleet.publish(parentID, id, second))).state, "applied");
+  assert.equal(lab.rows.get(id)!.publication!.receipt!.head, second);
+  lab.state.review = { url: "https://github.com/a/b/pull/1", head: second, draft: false, open: false, mergeable: false, state: "unknown", checks: [], blockers: ["closed"] };
+  await lab.fleet.forge(parentID, id);
+  await lab.fleet.forge(parentID, id);
+  assert.equal(lab.rows.get(id)!.status, "closed");
+  assert.equal(lab.notices("closed without merging").length, 1);
+  await lab.approve(await lab.fleet.retire(parentID, id));
+  assert.equal(lab.rows.get(id)!.retired, true);
+});
+
+test("retirement needs approval and a clean tree, frees capacity, and never satisfies a dependency", async () => {
+  const lab = harness();
+  const id = await lab.start();
+  await lab.settle(id, { outcome: "failed" });
+  const dependent = await lab.intake({ slug: "dependent", dependencies: [id] });
+  const other = await lab.intake({ slug: "other" });
+  assert.equal((await lab.fleet.dispatch(parentID, other.id) as { reason?: string }).reason, "Project capacity");
+  const tree = lab.trees.get(lab.rows.get(id)!.directory!)!;
+  tree.clean = false;
+  await assert.rejects(lab.fleet.retire(parentID, id), /Nothing was removed/);
+  tree.clean = true;
+  const request = await lab.fleet.retire(parentID, id);
+  assert.equal(lab.trees.size, 1, "a request alone removes nothing");
+  assert.equal((await lab.approve(request)).state, "applied");
+  assert.equal(lab.trees.size, 0);
+  assert.deepEqual(lab.preserved, [tree.head]);
+  await assert.rejects(lab.fleet.dispatch(parentID, dependent.id), /dependencies/);
+  assert.equal((await lab.fleet.dispatch(parentID, other.id) as { status: string }).status, "running");
+});
+
+test("a missing session releases capacity and wakes the liaison once; silent workers are reported", async () => {
+  const lab = harness();
+  const id = await lab.start();
+  lab.sessions.delete(id);
+  await lab.fleet.supervise();
+  await lab.fleet.supervise();
+  assert.equal(lab.rows.get(id)!.status, "stale");
+  assert.equal(lab.notices(`Firstmate worker alert: ${id}`).length, 1);
+  const busy = await lab.start({ slug: "busy" });
+  lab.sessions.get(busy)!.busy = true;
+  await lab.fleet.supervise();
+  assert.equal(lab.notices(`Firstmate worker alert: ${busy}`).length, 0);
+  lab.rows.get(busy)!.admittedAt = Date.now() - 31 * 60_000;
+  await lab.fleet.supervise();
+  await lab.fleet.supervise();
+  assert.equal(lab.notices(`Firstmate worker alert: ${busy}`).length, 1);
+});
+
+test("a scout keeps its whole report and is retired only after its wake is delivered", async () => {
+  const lab = harness();
+  const id = await lab.start({ kind: "scout" });
+  const report = `SUMMARY first.\n${"detail ".repeat(2_000)}END`;
+  lab.state.offline = true;
+  await lab.settle(id, { report }, 0);
+  assert.equal((lab.data.get(`tasks/${id}`) as Task).report!.text, report);
+  assert.equal(lab.rows.get(id)!.completion!.wake, "pending");
+  assert.equal(lab.rows.get(id)!.status, "complete");
+  lab.state.offline = false;
+  await lab.fleet.supervise();
+  assert.equal(lab.rows.get(id)!.completion!.wake, "sent");
+  assert.equal(lab.rows.get(id)!.status, "cleaned");
+  assert.equal(lab.notices("SUMMARY first.").length, 1);
+});
+
+test("validation custody is released only for a terminal or absent run, and replay is idempotent", async () => {
+  const lab = harness({ mode: "no-mistakes", forge: "github" });
+  const id = await lab.start();
+  const head = (await lab.settle(id)).completion!.workspace.head;
+  const applied = await lab.approve(await lab.fleet.validate(parentID, id, head));
+  lab.data.set(`decisions/${applied.id}`, { ...applied, state: "applying" });
+  assert.equal((await lab.fleet.decision(parentID, applied.id))!.state, "applied");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await assert.rejects(lab.fleet.steer(parentID, id, "blocked", "Change it."), /owns this branch/);
+  lab.state.run = { id: "run", branch: "b", head, status: "running", steps: [], passed: false };
+  await assert.rejects(lab.fleet.releaseValidation(parentID, id), /still active/);
+  lab.state.run.status = "failed";
+  assert.equal((await lab.approve(await lab.fleet.releaseValidation(parentID, id))).state, "applied");
+  assert.ok(lab.data.has(`archive/validation/${id}/${applied.id}`));
+  assert.equal((await lab.fleet.steer(parentID, id, "allowed", "Change it.") as { admitted: boolean }).admitted, true);
+});
+
+test("project policy, away grants and applied registrations keep their recorded bounds", async () => {
+  const lab = harness({ mode: "no-mistakes-prod-only", forge: "github", branchPrefix: "team/", capacity: 3 });
+  assert.equal((await lab.intake({ surface: "internal" })).mode, "direct-PR");
+  assert.equal((await lab.intake()).mode, "no-mistakes");
+  const id = await lab.start({ surface: "internal", model: { providerID: "p", id: "m", variant: "high" } });
+  assert.match(lab.rows.get(id)!.branch, /^team\//);
+  assert.equal(lab.rows.get(id)!.model!.variant, "high");
+  const head = (await lab.settle(id)).completion!.workspace.head;
+  await lab.approve(await lab.fleet.publish(parentID, id, head));
+  lab.state.review = { url: "https://github.com/a/b/pull/1", head, draft: false, open: true, mergeable: true, state: "clean", checks: [], blockers: [] };
+  const until = Date.now() + 60_000;
+  await lab.approve(await lab.fleet.changePosture(parentID, "away", until, [{ task: id, head }]));
+  (lab.data.get("posture") as { until: number }).until = Date.now() - 1;
+  await assert.rejects(lab.fleet.land(parentID, id, head), /away grant/);
+
+  const registry = harness();
+  const { projectID: _projectID, lineage: _lineage, ...policy } = registry.data.get("projects/app") as Project;
+  registry.data.delete("projects/app");
+  const added = await registry.approve(await registry.fleet.register(parentID, { ...policy, origin: "/source" }, "/source"));
+  registry.data.set("projects/app", { ...policy, origin: "/source", projectID: "app-project", lineage: "lineage" });
+  registry.data.set(`decisions/${added.id}`, { ...added, state: "applying" });
+  assert.equal((await registry.fleet.decision(parentID, added.id))!.state, "applied");
+});
+
+test("a land form approved after retirement is stale rather than a recorded landing", async () => {
+  const lab = harness();
+  const id = await lab.start();
+  const head = (await lab.settle(id)).completion!.workspace.head;
+  const landing = await lab.fleet.land(parentID, id, head);
+  await lab.approve(await lab.fleet.retire(parentID, id));
+  assert.equal((await lab.approve(landing)).state, "stale");
+  assert.equal(lab.state.published, undefined);
+});
+
+test("a long ship report keeps its conclusion in the completion notice", async () => {
+  const lab = harness();
+  const id = await lab.start();
+  await lab.settle(id, { report: `${"detail ".repeat(2_000)}CONCLUSION: one blocker remains.` });
+  const [notice] = lab.notices(`Firstmate worker completion: ${id}`);
+  assert.match(notice!.text, /CONCLUSION: one blocker remains\./);
+  assert.doesNotMatch(notice!.text, /retained in task status/);
+});
+
+async function publishedShip(lab: ReturnType<typeof harness>) {
+  const id = await lab.start();
+  const head = (await lab.settle(id)).completion!.workspace.head;
+  await lab.approve(await lab.fleet.publish(parentID, id, head));
+  lab.state.review = { url: "https://github.com/a/b/pull/1", head, draft: false, open: true, mergeable: true, state: "clean",
+    checks: [{ name: "ci", result: "success" }], blockers: [] };
+  return { id, head };
+}
+
+test("neither standing yolo nor an away grant lands over requested changes", async () => {
+  const lab = harness({ yolo: true, mode: "direct-PR", forge: "github" });
+  const { id, head } = await publishedShip(lab);
+  lab.state.review!.changesRequested = true;
+  const attended = await lab.fleet.land(parentID, id, head);
+  assert.equal(attended.state, "pending");
+  assert.equal((attended.operation as { changesRequested?: boolean }).changesRequested, true);
+  await lab.approve(await lab.fleet.changePosture(parentID, "away", Date.now() + 60_000, [{ task: id, head }]));
+  await assert.rejects(lab.fleet.land(parentID, id, head), /requested changes/);
+  assert.equal(lab.rows.get(id)!.status, "review");
+});
+
+test("a pull request that moved off its published head alerts the liaison once", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id } = await publishedShip(lab);
+  lab.state.moved = true;
+  await lab.fleet.supervise();
+  await lab.fleet.supervise();
+  assert.equal(lab.notices(`Firstmate worker alert: ${id}`).length, 1);
+  assert.match(lab.rows.get(id)!.error!, /moved/);
+});
+
+test("a published pull request stays supervised after a steer that adds no commit", async () => {
+  for (const offline of [false, true]) {
+    const lab = harness({ mode: "direct-PR", forge: "github" });
+    const { id, head } = await publishedShip(lab);
+    await lab.fleet.steer(parentID, id, "explain", "Explain the change.");
+    lab.state.offline = offline;
+    await lab.settle(id, { turnID: "explained" }, 0);
+    lab.state.offline = false;
+    await lab.fleet.supervise();
+    assert.equal(lab.rows.get(id)!.completion!.wake, "sent");
+    lab.state.review!.checks = [{ name: "ci", result: "failure" }];
+    await lab.fleet.supervise();
+    assert.equal(lab.rows.get(id)!.status, "review");
+    assert.equal(lab.rows.get(id)!.completion!.workspace.head, head);
+    assert.equal(lab.notices("A check failed").length, 1);
+  }
+});
+
+test("feedback reaches the exact worker only after approval of its exact text, once", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id } = await publishedShip(lab);
+  const turnID = lab.rows.get(id)!.completion!.turnID;
+  lab.rows.get(id)!.completion!.report = "Implemented the change.";
+  const handoff = await lab.fleet.handoff(parentID, id);
+  assert.equal((handoff.operation as { turnID: string }).turnID, turnID);
+  assert.equal((await lab.answer(handoff, { feedback: "Rename the flag." })).state, "applied");
+  await lab.fleet.ingestFeedback(parentID, id);
+  await lab.fleet.ingestFeedback(parentID, id);
+  const delivered = () => [...lab.inbox.values()].filter((entry) => entry.id === id && entry.text.includes("Review feedback"));
+  const request = await lab.fleet.routeFeedback(parentID, id) as { state: string; operation: { message: string } };
+  const duplicate = await lab.fleet.routeFeedback(parentID, id);
+  assert.equal(request.state, "pending");
+  assert.deepEqual(delivered(), [], "a request delivers nothing");
+  assert.match(request.operation.message, /f:1:\n  > Handle the empty case\./);
+  assert.match(request.operation.message, /f:2:\n  > Handle the empty case\./);
+  assert.match(request.operation.message, /operator review:\n  > Rename the flag\./);
+  assert.equal((await lab.approve(request)).state, "applied");
+  assert.equal((await lab.approve(duplicate)).state, "stale");
+  assert.deepEqual(await lab.fleet.routeFeedback(parentID, id), { task: id, routed: 0 });
+  assert.deepEqual(delivered().map(({ text }) => text), [request.operation.message]);
+});
+
+test("a sweep pages unswept context, files notes, and an approved import keeps existing memory", async () => {
+  const lab = harness();
+  const queued = await lab.intake();
+  lab.state.messages = Array.from({ length: 101 }, (_, index) => ({ id: `m${index}`, role: "user" as const, text: `note ${index}` }));
+  const first = await lab.fleet.sweep(parentID);
+  assert.equal(first.through, "m99");
+  assert.equal(first.remaining, 1);
+  assert.deepEqual(first.openRecords.map(({ id }) => id), [queued.id]);
+  const receipt = await lab.fleet.completeSweep(parentID, "m99", [{ key: "style", text: "Prefer short reports." }]);
+  assert.equal(receipt.unswept, 1);
+  assert.deepEqual((await lab.fleet.sweep(parentID)).messages.map(({ id }) => id), ["m100"]);
+  lab.state.files.set("/home/learnings.md", "# Learnings\n\n- Never force push. <!--P-->\n  It loses work.\nLoose prose.\n");
+  const request = await lab.fleet.importMemory(parentID, "/home/learnings.md");
+  assert.equal((request.operation as { skipped: number }).skipped, 1);
+  assert.equal((await lab.fleet.operatorMemory()).length, 1, "a request imports nothing");
+  await lab.approve(request);
+  await lab.approve(await lab.fleet.importMemory(parentID, "/home/learnings.md"));
+  assert.deepEqual((await lab.fleet.operatorMemory()).map(({ text }) => text).sort(),
+    ["Never force push. <!--P-->\nIt loses work.", "Prefer short reports."]);
+});
+
+test("a maintenance drain needs settled work, blocks mutation, and reports changed custody on resume", async () => {
+  const lab = harness({ capacity: 3 });
+  const id = await lab.start();
+  await assert.rejects(lab.fleet.drain(parentID), /running worker/);
+  await lab.settle(id);
+  const queued = await lab.intake({ slug: "later" });
+  lab.state.unschedulable = true;
+  assert.equal((await lab.approve(await lab.fleet.drain(parentID))).state, "stale");
+  assert.equal(lab.data.has("maintenance"), false);
+  lab.state.unschedulable = false;
+  assert.equal((await lab.approve(await lab.fleet.drain(parentID))).state, "applied");
+  assert.equal(lab.state.scheduled, false);
+  const before = [...lab.data.keys()];
+  for (const mutation of [
+    () => lab.intake({ slug: "refused" }),
+    () => lab.fleet.hold(parentID, queued.id, "wait"),
+    () => lab.fleet.memory(parentID, undefined, { key: "note", text: "text" }),
+    () => lab.fleet.feedback(parentID, id, { source: "a", text: "b" }),
+    () => lab.fleet.ingestFeedback(parentID, id),
+    () => lab.fleet.completeSweep(parentID, "m0"),
+    () => lab.fleet.pipeline(parentID, id, "run"),
+    () => lab.fleet.land(parentID, id, "head"),
+    () => lab.fleet.interrupt(parentID, id),
+  ]) await assert.rejects(mutation(), /drained/);
+  assert.deepEqual([...lab.data.keys()], before);
+  await assert.rejects(lab.fleet.dispatch(parentID, queued.id), /drained/);
+  await assert.rejects(lab.fleet.steer(parentID, id, "k", "Continue."), /drained/);
+  await assert.rejects(lab.fleet.retire(parentID, id), /drained/);
+  lab.trees.get(lab.rows.get(id)!.directory!)!.head = "changed-outside";
+  const resume = await lab.fleet.resume(parentID);
+  assert.match((resume.operation as unknown as { mismatches: string[] }).mismatches.join(), /head changed/);
+  assert.equal((await lab.approve(resume)).state, "applied");
+  assert.equal(lab.state.scheduled, true);
+  assert.equal((await lab.fleet.dispatch(parentID, queued.id) as { status: string }).status, "running");
+});
+
+test("approved feedback whose admission failed or was interrupted reaches the worker once", async () => {
+  const lab = harness();
+  const id = await lab.start();
+  await lab.settle(id);
+  await lab.fleet.feedback(parentID, id, { source: "operator", text: "Rename the flag." });
+  const request = await lab.fleet.routeFeedback(parentID, id) as { id: string };
+  const delivered = () => [...lab.inbox.values()].filter((entry) => entry.id === id && entry.text.includes("Rename the flag."));
+  lab.state.rejected = 1;
+  const applied = await lab.approve(request);
+  assert.equal(applied.state, "applied");
+  assert.equal(delivered().length, 0);
+  assert.deepEqual(await lab.fleet.routeFeedback(parentID, id), { task: id, routed: 0 });
+  await lab.fleet.recover();
+  assert.equal(delivered().length, 1);
+
+  await lab.settle(id, { turnID: "addressed" });
+  const [key, entry] = [...lab.data].find(([key]) => key.startsWith(`feedback/${id}/`))!;
+  const { routedAt: _routedAt, routedBy: _routedBy, ...unmarked } = entry as Record<string, unknown>;
+  lab.data.set(key, unmarked);
+  lab.data.set(`decisions/${applied.id}`, { ...applied, state: "applying" });
+  assert.equal((await lab.fleet.decision(parentID, applied.id))!.state, "applied");
+  assert.equal(delivered().length, 1);
+  assert.deepEqual(await lab.fleet.routeFeedback(parentID, id), { task: id, routed: 0 });
+});
+
+test("missing-session recovery delivers approved but undelivered feedback exactly once", async () => {
+  const lab = harness();
+  const id = await lab.start();
+  await lab.settle(id);
+  await lab.fleet.feedback(parentID, id, { source: "operator", text: "Rename the flag." });
+  const request = await lab.fleet.routeFeedback(parentID, id) as { id: string; operation: { message: string } };
+  lab.state.rejected = 1;
+  const applied = await lab.approve(request);
+  lab.sessions.delete(id);
+  await lab.fleet.supervise();
+  assert.equal(lab.rows.get(id)!.status, "stale");
+  const delivered = () => [...lab.inbox.values()].filter((entry) => entry.id === id && entry.text.includes(request.operation.message));
+  assert.equal(delivered().length, 0);
+  assert.equal((await lab.approve(await lab.fleet.recoverMissing(parentID, id))).state, "applied");
+  assert.equal(delivered().length, 1);
+  assert.match(delivered()[0]!.text, /former session is missing/);
+
+  lab.data.set(`decisions/${applied.id}`, { ...applied, state: "applying" });
+  assert.equal((await lab.fleet.decision(parentID, applied.id))!.state, "applied");
+  await lab.fleet.recover();
+  assert.equal(delivered().length, 1);
+  assert.deepEqual(await lab.fleet.routeFeedback(parentID, id), { task: id, routed: 0 });
+});
+
+test("a sweep reads completed compaction summaries whole", async () => {
+  const summary = `The operator prefers short reports. ${"detail ".repeat(500)}END`;
+  const runtime = new OpenCode2Runtime({ session: { async context() {
+    return [
+      { type: "compaction", id: "c0", status: "failed" },
+      { type: "compaction", id: "c1", status: "completed", summary },
+      { type: "user", id: "u1", text: "Continue." },
+    ];
+  } } } as never, {} as never);
+  const lab = harness();
+  lab.state.messages = await runtime.transcript(parentID);
+  assert.deepEqual((await lab.fleet.sweep(parentID)).messages, [
+    { id: "c1", role: "compaction", text: summary },
+    { id: "u1", role: "user", text: "Continue." },
+  ]);
+});
+
+test("an oversized operator note does not hide the notes after it", async () => {
+  const lab = harness();
+  await lab.fleet.memory(parentID, undefined, { key: "a-large", text: "x".repeat(20_000) });
+  await lab.fleet.memory(parentID, undefined, { key: "b-small", text: "Prefer short reports." });
+  const context = (await lab.fleet.memoryContext())!;
+  assert.match(context, /b-small: Prefer short reports\./);
+  assert.match(context, /\[1 notes omitted/);
+});
+
+test("a sweep marks a provider compaction as unreadable rather than swept", async () => {
+  const runtime = new OpenCode2Runtime({ session: { async context() {
+    return [{ type: "compaction", id: "c1", status: "completed", summary: "", native: { messages: [] } }];
+  } } } as never, {} as never);
+  const lab = harness();
+  lab.state.messages = await runtime.transcript(parentID);
+  assert.match((await lab.fleet.sweep(parentID)).messages[0]!.text, /cannot be read/);
+  assert.deepEqual((await lab.fleet.completeSweep(parentID, "c1")).unreadable, ["c1"]);
+});

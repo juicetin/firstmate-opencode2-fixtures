@@ -26,7 +26,8 @@ export async function modelFixture() {
       let calls: Tool[] = [];
       if (latest.includes("summarize for a liaison what this worker did")) {
         output = "Scripted worker summary.";
-      } else if (latest.includes("FIRSTMATE_FIXTURE_ACTION ") && tools.includes("worker_status") && last?.role === "user") {
+      } else if (latest.includes("FIRSTMATE_FIXTURE_ACTION ") &&
+        (tools.includes("worker_status") || tools.includes("fleet_status")) && last?.role === "user") {
         const action = latest.split("\n").find((line) => line.startsWith("FIRSTMATE_FIXTURE_ACTION "));
         calls = JSON.parse(action!.slice("FIRSTMATE_FIXTURE_ACTION ".length)) as Tool[];
       } else if (latest.includes("FIRSTMATE_BACKGROUND_SHELL") && tools.includes("shell") &&
@@ -37,6 +38,18 @@ export async function modelFixture() {
         calls = [{ name: "subagent", args: { agent: "general", description: "Fixture descendant", prompt: "FIRSTMATE_FIXTURE_DESCENDANT" } }];
       } else if (latest.includes("FIRSTMATE_FIXTURE_DESCENDANT")) {
         await setTimeout(8000);
+      } else if (latest.includes("FIRSTMATE_FLEET_SCOUT")) {
+        await setTimeout(2500);
+        output = "Scout report: use the existing release note rather than creating a second file.";
+      } else if (latest.includes("FIRSTMATE_FLEET_SHIP") && !request.messages.some((message) => message.role === "tool")) {
+        await setTimeout(3000);
+        if (tools.includes("shell")) {
+          calls = [{
+            name: "shell",
+            args: { command: "printf 'release note\\n' > release.txt && git add release.txt && git commit -m 'Add release note' && test -f release.txt",
+              description: "Commit the authorized fixture change" },
+          }];
+        }
       } else if (latest.includes("LIAISON_RESPONSIVE")) {
         output = "Liaison responded while both workers existed.";
       }

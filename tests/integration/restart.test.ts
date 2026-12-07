@@ -2,14 +2,12 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { modelFixture } from "./model.ts";
-import { eventually, fixture } from "./server.ts";
-
-const plugin = fileURLToPath(new URL("../..", import.meta.url));
+import { copyPlugin, eventually, fixture } from "./server.ts";
 
 test("a service restart during a background shell resumes the worker and wakes the liaison without steering", { timeout: 60_000 }, async (t) => {
   const lab = await fixture();
+  const plugin = await copyPlugin(lab.root);
   const provider = await modelFixture();
   let server: Awaited<ReturnType<typeof lab.start>> | undefined;
   t.after(async () => { await server?.stop(); await provider.stop(); await lab.dispose(); });
