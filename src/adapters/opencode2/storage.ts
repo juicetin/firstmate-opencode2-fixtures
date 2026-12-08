@@ -10,6 +10,10 @@ const server = globalThis as typeof globalThis & { [key: symbol]: Serial | undef
 export const openCodeSerial = server[Symbol.for("firstmate.operation-serial.v1")] ??=
   new Serial();
 
+export function openCodeScope(projectID: string, root: string) {
+  return createHash("sha256").update(JSON.stringify([projectID, root])).digest("hex");
+}
+
 export class OpenCodeRecords implements Records {
   private readonly context: Plugin.Context;
   private readonly prefix: string;
@@ -50,7 +54,7 @@ export class OpenCode2Storage implements StateStore {
 
   constructor(context: Plugin.Context, projectID: string, root: string, fleet = false) {
     this.context = context;
-    const scope = createHash("sha256").update(JSON.stringify([projectID, root])).digest("hex");
+    const scope = openCodeScope(projectID, root);
     this.prefix = fleet ? `fleet/v1/${scope}/worker/` : `registry/v1/${scope}/`;
   }
 

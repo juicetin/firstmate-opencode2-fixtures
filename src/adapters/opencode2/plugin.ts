@@ -4,9 +4,10 @@ import { Schema } from "effect";
 import { Workers } from "../../domain/workers.ts";
 import type { RuntimeEvent } from "../../ports/agent-runtime.ts";
 import { liaisonInstructions } from "../../prompts/liaison.ts";
+import { attentionHook, createAttention } from "./attention.ts";
 import { setupFleet } from "./fleet.ts";
 import { OpenCode2Runtime } from "./runtime.ts";
-import { OpenCode2Storage, openCodeSerial } from "./storage.ts";
+import { OpenCode2Storage, OpenCodeRecords, openCodeScope, openCodeSerial } from "./storage.ts";
 import { OpenCode2Worktrees } from "./worktrees.ts";
 
 const sessionID = Schema.String.check(Schema.isPattern(/^ses_[A-Za-z0-9]+$/));
@@ -40,7 +41,8 @@ export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | void>
   const store = new OpenCode2Storage(ctx, projectID, repoRoot);
   const runtime = new OpenCode2Runtime(ctx, store);
   const workspaces = new OpenCode2Worktrees(ctx, scope, () => runtime.client());
-  const workers = new Workers(scope, runtime, workspaces, store, openCodeSerial);
+  const attention = createAttention(ctx, new OpenCodeRecords(ctx, `attention/v1/${openCodeScope(projectID, repoRoot)}/`), openCodeSerial);
+  const workers = new Workers(scope, runtime, workspaces, store, openCodeSerial, undefined, attention);
   const shutdown = new AbortController();
   const report = (error: unknown) => console.error("Firstmate reconciliation:", error instanceof Error ? error.message : String(error));
   const dispatch = (event: RuntimeEvent) => {
@@ -55,6 +57,8 @@ export async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup | void>
   });
   if (ctx.location.directory !== repoRoot) return () => shutdown.abort();
 
+  await ctx.experimental.push.hook("send", attentionHook(attention, report));
+  await attention.replay();
   await ctx.agent.transform((editor) => {
     editor.update("liaison", (agent) => {
       agent.name = Agent.Name.make("liaison");

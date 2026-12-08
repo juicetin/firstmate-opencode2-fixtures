@@ -77,8 +77,8 @@ export async function fixture() {
     server.stdout.on("data", (chunk: Buffer) => { logs += chunk.toString(); });
     server.stderr.on("data", (chunk: Buffer) => { logs += chunk.toString(); });
     const exited = new Promise<void>((resolve) => server.once("close", () => resolve()));
-    const stop = async () => {
-      server.kill("SIGTERM");
+    const stop = async (signal: NodeJS.Signals = "SIGTERM") => {
+      server.kill(signal);
       await exited;
     };
     try {

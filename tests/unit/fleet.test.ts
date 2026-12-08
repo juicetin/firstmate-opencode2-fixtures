@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { OpenCode2Runtime } from "../../src/adapters/opencode2/runtime.ts";
+import { Attention, attentionID } from "../../src/domain/attention.ts";
+import type { NativePushNotification } from "../../src/domain/attention.ts";
 import { Fleet } from "../../src/domain/fleet.ts";
 import type { Platform } from "../../src/domain/fleet.ts";
 import type { PipelineRun, Project, Records, Task, TaskInput } from "../../src/domain/fleet-records.ts";
@@ -186,13 +188,31 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
   };
   const serial = new Serial();
   const answers = new Map<string, "approve" | "decline" | { feedback: string }>();
+  const native = {
+    pushes: [] as NativePushNotification[],
+    clears: [] as string[][],
+    fail: false,
+    async push(notification: NativePushNotification) {
+      if (native.fail) throw new Error("native push unavailable");
+      native.pushes.push(notification);
+    },
+    async clear(ids: readonly string[]) { native.clears.push([...ids]); },
+  };
+  const makeAttention = () => new Attention(records, native, {
+    serial,
+    heartbeat: {
+      liaisonID: parentID, sessionID: parentID, directory: "/neutral", version: "test", pid: 1,
+      startedAt: 1, staleAfterMs: 60_000,
+    },
+  });
+  let attention = makeAttention();
   let fleet: Fleet;
   const platform: Platform = {
     async lineage() { return project.lineage; },
     async project() { return project; },
     async clone() {},
     async form(decision: { id: string }) { return answers.get(decision.id) ?? "pending"; },
-    workers: () => new Workers({ projectID: project.projectID, repoRoot: project.root }, runtime, workspaces, store, serial, fleet),
+    workers: () => new Workers({ projectID: project.projectID, repoRoot: project.root }, runtime, workspaces, store, serial, fleet, attention),
     async quota(selection: ModelSelection) { return state.quota ?? healthyQuota(selection); },
     async pipeline() { return state.run!; },
     async latestRun() { return state.run; },
@@ -209,9 +229,10 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
       state.scheduled = active;
     },
   };
-  fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory);
+  fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory, attention);
   const restart = () => {
-    fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory);
+    attention = makeAttention();
+    fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory, attention);
     return fleet;
   };
   const approve = async (proposal: unknown) => {
@@ -242,7 +263,7 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
     return (await fleet.decision(parentID, id))!;
   };
   return {
-    get fleet() { return fleet; }, restart, data, rows, sessions, trees, inbox, preserved, state,
+    get fleet() { return fleet; }, get attention() { return attention; }, native, restart, data, rows, sessions, trees, inbox, preserved, state,
     approve, answer, intake, settle, start, notices,
   };
 }
@@ -437,6 +458,167 @@ test("a pull request that moved off its published head alerts the liaison once",
   await lab.fleet.supervise();
   assert.equal(lab.notices(`Firstmate worker alert: ${id}`).length, 1);
   assert.match(lab.rows.get(id)!.error!, /moved/);
+});
+
+test("pending decisions use native attention records and clear once", async () => {
+  const lab = harness();
+  const proposal = await lab.fleet.changePosture(parentID, "quiet");
+  assert.equal(proposal.state, "pending");
+  let [record] = await lab.attention.list({ kind: "pending-decision", state: "active" });
+  assert.ok(record);
+  assert.equal(record.subject, proposal.id);
+  assert.equal(record.nativeID, proposal.id);
+  assert.equal(record.delivery, "plugin");
+  assert.equal(lab.native.pushes.length, 1);
+  assert.equal(lab.native.pushes[0]?.id, proposal.id, "the plugin push replaces the native form id rather than adding a second id");
+
+  const hookObserved = await lab.attention.observeNative({
+    id: proposal.id, type: "form", sessionID: parentID,
+    title: "Firstmate: posture", body: "Approve the posture", attention: true,
+  });
+  assert.equal(hookObserved?.id, record.id);
+  assert.equal(hookObserved?.nativeObservedAt !== undefined, true);
+  const id = record.id;
+  lab.restart();
+  await lab.fleet.recover();
+  [record] = await lab.attention.list({ kind: "pending-decision", state: "active" });
+  assert.equal(record?.id, id);
+  assert.equal(lab.native.pushes.length, 1);
+
+  await lab.approve(proposal);
+  assert.equal((await lab.attention.list({ kind: "pending-decision", state: "active" })).length, 0);
+  const resolved = (await lab.attention.list({ kind: "pending-decision", state: "resolved" }))[0];
+  assert.equal(resolved?.id, id);
+  assert.ok(resolved?.clearedAt);
+  assert.deepEqual(lab.native.clears, [[proposal.id]]);
+  lab.restart();
+  await lab.fleet.recover();
+  assert.deepEqual(lab.native.clears, [[proposal.id]], "restart does not repeat the native clear");
+});
+
+test("worker lifecycle conditions produce durable native attention with stable ids", async () => {
+  for (const condition of ["worker-stuck", "worker-unsettled", "worker-stale", "worker-failed"] as const) {
+    const lab = harness();
+    const id = await lab.start();
+    const row = lab.rows.get(id)!;
+    if (condition === "worker-stuck") {
+      const child = lab.sessions.get(id)!;
+      Object.assign(child, { busy: true, background: ["shell:child"], outcome: undefined, turnID: undefined, idleAt: undefined });
+      row.status = "running";
+      row.admittedAt = Date.now() - 31 * 60 * 1_000;
+    } else if (condition === "worker-unsettled") {
+      const child = lab.sessions.get(id)!;
+      Object.assign(child, { outcome: undefined, turnID: undefined, idleAt: undefined });
+      row.status = "running";
+      row.admittedAt = Date.now() - 3 * 60 * 1_000;
+    } else if (condition === "worker-stale") {
+      lab.sessions.delete(id);
+    } else {
+      await lab.settle(id, { outcome: "failed" });
+    }
+    await lab.fleet.supervise();
+    const [record] = await lab.attention.list({ kind: condition });
+    assert.ok(record, condition);
+    assert.equal(record.subject, id);
+    const key = (JSON.parse(record.dedupe) as [string, string, string])[2];
+    assert.equal(record.id, attentionID(condition, id, key));
+    assert.equal(lab.native.pushes.filter((push) => push.id === record.id).length, 1, condition);
+    const idBefore = record.id;
+    await lab.fleet.supervise();
+    lab.restart();
+    await lab.fleet.supervise();
+    assert.equal((await lab.attention.list({ kind: condition }))[0]?.id, idBefore, condition);
+    assert.equal(lab.native.pushes.filter((push) => push.id === idBefore).length, 1, condition);
+  }
+});
+
+test("failed checks alert native attention once and clear when checks recover", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id, head } = await publishedShip(lab);
+  lab.state.review!.checks = [{ name: "ci", result: "failure" }];
+  await lab.fleet.supervise();
+  await lab.fleet.supervise();
+  const [record] = await lab.attention.list({ kind: "failed-check" });
+  assert.ok(record);
+  assert.equal(record.subject, id);
+  assert.equal(record.id, attentionID("failed-check", id, `review:${head}:failed-check`));
+  assert.equal(lab.native.pushes.filter((push) => push.id === record.id).length, 1);
+  lab.restart();
+  await lab.fleet.supervise();
+  assert.equal((await lab.attention.list({ kind: "failed-check" }))[0]?.id, record.id);
+  assert.equal(lab.native.pushes.filter((push) => push.id === record.id).length, 1);
+
+  lab.state.review!.checks = [{ name: "ci", result: "failure" }, { name: "lint", result: "failure" }];
+  await lab.fleet.supervise();
+  assert.equal((await lab.attention.list({ kind: "failed-check", state: "active" })).length, 1,
+    "changing the failing-check set must not create a second active failed-check record");
+  assert.equal((await lab.attention.list({ kind: "failed-check" }))[0]?.id, record.id);
+
+  lab.state.review!.checks = [{ name: "ci", result: "success" }];
+  await lab.fleet.supervise();
+  assert.equal((await lab.attention.list({ kind: "failed-check", state: "active" })).length, 0);
+  assert.equal((await lab.attention.list({ kind: "failed-check", state: "resolved" }))[0]?.id, record.id);
+  assert.deepEqual(lab.native.clears.at(-1), [record.id]);
+});
+
+test("a withdrawn change request clears its pull-request attention once checks are healthy", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id } = await publishedShip(lab);
+  lab.state.review!.changesRequested = true;
+  await lab.fleet.supervise();
+  await lab.fleet.supervise();
+  const [record] = await lab.attention.list({ kind: "pull-request" });
+  assert.ok(record);
+  assert.equal(record.subject, id);
+  assert.equal(lab.native.pushes.filter((push) => push.id === record.id).length, 1);
+
+  lab.state.review!.changesRequested = false;
+  await lab.fleet.supervise();
+  assert.equal((await lab.attention.list({ kind: "pull-request", state: "active" })).length, 0,
+    "withdrawing the change request must resolve the prior pull-request attention");
+  assert.equal((await lab.attention.list({ kind: "pull-request", state: "resolved" }))[0]?.id, record.id);
+  assert.deepEqual(lab.native.clears.at(-1), [record.id]);
+});
+
+test("merging a pull request resolves a dangling changes-requested attention", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id, head } = await publishedShip(lab);
+  lab.state.review!.changesRequested = true;
+  await lab.fleet.supervise();
+  await lab.fleet.supervise();
+  const [record] = await lab.attention.list({ kind: "pull-request" });
+  assert.ok(record);
+  assert.equal(lab.native.pushes.filter((push) => push.id === record.id).length, 1);
+
+  lab.state.review!.open = false;
+  lab.state.review!.mergedHead = head;
+  await lab.fleet.supervise();
+  assert.equal((await lab.attention.list({ kind: "pull-request", subject: id, state: "active" })).length, 1,
+    "only the fresh merged notice should remain active");
+  const resolved = await lab.attention.list({ kind: "pull-request", subject: id, state: "resolved" });
+  assert.ok(resolved.some((entry) => entry.id === record.id),
+    "merging must resolve the superseded changes-requested attention");
+  assert.deepEqual(lab.native.clears.at(-1), [record.id]);
+});
+
+test("closing a pull request without merging resolves a dangling changes-requested attention", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id } = await publishedShip(lab);
+  lab.state.review!.changesRequested = true;
+  await lab.fleet.supervise();
+  await lab.fleet.supervise();
+  const [record] = await lab.attention.list({ kind: "pull-request" });
+  assert.ok(record);
+  assert.equal(lab.native.pushes.filter((push) => push.id === record.id).length, 1);
+
+  lab.state.review!.open = false;
+  await lab.fleet.supervise();
+  assert.equal((await lab.attention.list({ kind: "pull-request", subject: id, state: "active" })).length, 1,
+    "only the fresh closed notice should remain active");
+  const resolved = await lab.attention.list({ kind: "pull-request", subject: id, state: "resolved" });
+  assert.ok(resolved.some((entry) => entry.id === record.id),
+    "closing must resolve the superseded changes-requested attention");
+  assert.deepEqual(lab.native.clears.at(-1), [record.id]);
 });
 
 test("a published pull request stays supervised after a steer that adds no commit", async () => {

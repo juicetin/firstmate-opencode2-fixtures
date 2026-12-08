@@ -218,6 +218,26 @@ That session's agent can only call the observation tool, and no model turn runs 
 Keep OpenCode automations enabled; if scheduling fails, the service log reports it and `fleet_reconcile` still reconciles and returns `supervisionError`.
 A pull request that no longer matches its published head or base alerts the liaison once, because its checks and reviews can no longer be observed.
 The liaison is alerted once for a missing or moved session, a worker idle without a settled turn, or one unsettled for 30 minutes.
+
+### Native attention
+
+`fleet_attention` reads durable attention records and the service/liaison heartbeat, and `fleet_status` and `fleet_ahoy` include their active records.
+Records cover pending decisions, stuck, unsettled, stale and failed workers, failed checks, pull-request conditions, and service gaps.
+Each record has a stable `attn_…` id, kind, subject, state, timestamps, and dedupe identity; repeating the same condition or replaying after restart does not create another notification.
+Pending decisions use OpenCode's native push surface with the native form id, so a native form notification with the same id is replaced rather than duplicated.
+Failed checks and worker conditions use the same plugin push path, and `experimental.push.clear` removes them when the condition resolves.
+Native form and permission notifications are also observed into the same durable model.
+`fleet_attention` accepts `state` (`active`, `resolved`, or `all`), `kind`, and `limit` filters.
+
+The heartbeat is refreshed at startup, recovery, and each five-minute supervision run, with a default stale threshold of 15 minutes.
+Set `fleet_attention_stale_after_ms` in the fleet plugin options to change that threshold; keep it above the five-minute supervision interval for normal operation.
+`heartbeat.freshness` is `fresh`, `stale`, or `stopped`, and the record includes the last detected service gap.
+A closed OpenCode client does not stop server-side native push; actual device delivery still requires the running OpenCode service and a registered phone.
+A dead OpenCode service cannot report its own outage.
+The last heartbeat remains durable, and the first successful restart records a `service-gap` with its outage interval; this is recovery evidence, not real-time service-down coverage.
+The controlling scope is OC2-native only, so no ntfy, Herdr, OS-notification, webhook, or external-watchdog delivery is added.
+See the [native attention acceptance matrix](parity.md#native-attention-acceptance-matrix-t05-replaces-p13-external-channel-wording) for the condition-by-condition boundary.
+
 Use `fleet_validate_release` to approve release of validation custody once its run is terminal or was never created.
 The status check must answer, so initialize or restart `no-mistakes` first if it is unavailable.
 Use `fleet_retire` to approve retirement of a clean workspace that will not land.

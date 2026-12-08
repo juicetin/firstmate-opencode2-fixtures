@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { createECDH, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import { createServer as createHttpsServer } from "node:https";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { OpenCodeClient } from "@opencode/client";
 import { modelFixture } from "./model.ts";
@@ -37,12 +40,61 @@ test("one neutral liaison operates two real OpenCode projects across restart", {
   const provider = await modelFixture();
   let server: Awaited<ReturnType<typeof lab.start>> | undefined;
   t.after(async () => { await server?.stop(); await provider.stop(); await lab.dispose(); });
+  const relayRequests: { url: string; body: string; at: number }[] = [];
+  const relayKey = join(lab.root, "relay-key.pem");
+  const relayCert = join(lab.root, "relay-cert.pem");
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", relayKey, "-out", relayCert,
+    "-subj", "/CN=127.0.0.1", "-days", "1",
+  ], { stdio: "ignore" });
+  const relay = createHttpsServer({
+    key: await readFile(relayKey), cert: await readFile(relayCert),
+  }, (request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      relayRequests.push({ url: request.url ?? "", body: Buffer.concat(chunks).toString("utf8"), at: Date.now() });
+      response.writeHead(200, { "content-type": "application/json" }).end("{}");
+    });
+  });
+  await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+  const relayAddress = relay.address();
+  assert.ok(relayAddress && typeof relayAddress !== "string");
+  t.after(() => new Promise<void>((resolve) => relay.close(() => resolve())));
   const parentID = `ses_${randomUUID().replaceAll("-", "")}`;
   const neutral = join(lab.root, "neutral");
   const other = join(lab.root, "other-repo");
   const release = join(lab.root, "release-checkout");
   const configDir = join(lab.env.XDG_CONFIG_HOME, "opencode");
   const plugin = await copyPlugin(lab.root);
+  const observerPlugin = join(lab.root, "attention-observer-plugin");
+  await mkdir(join(observerPlugin, ".opencode", "plugins"), { recursive: true });
+  await writeFile(join(observerPlugin, "package.json"), JSON.stringify({
+    name: "attention-observer-fixture", type: "module", exports: "./.opencode/plugins/observer.ts",
+  }));
+  await symlink(join(plugin, "node_modules"), join(observerPlugin, "node_modules"), "dir");
+  const observedFile = join(lab.root, "native-push.jsonl");
+  await writeFile(join(observerPlugin, ".opencode", "plugins", "observer.ts"), `import { appendFileSync } from "node:fs";
+import { Plugin } from "@opencode/plugin";
+const file = ${JSON.stringify(observedFile)};
+const append = (value) => appendFileSync(file, JSON.stringify(value) + "\\n");
+export default Plugin.define({
+  id: "attention-observer",
+  async setup(ctx) {
+    append({ type: "observer-loaded", at: Date.now() });
+    await ctx.experimental.push.hook("send", (event) => {
+      append({
+        id: event.id, type: event.type, sessionID: event.sessionID,
+        title: event.title, body: event.body, attention: event.attention,
+      });
+    });
+  },
+});
+`);
+  const observed = async () => (await readFile(observedFile, "utf8").catch(() => ""))
+    .split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
+      id: string; type: string; sessionID: string; title: string; body: string; attention: boolean;
+    });
   await Promise.all([mkdir(neutral), mkdir(other), mkdir(configDir, { recursive: true })]);
   lab.gitAt(other, "init", "-b", "main");
   await writeFile(join(other, "AGENTS.md"), "Use SCOUT_PROJECT_INSTRUCTIONS when investigating this project.\n");
@@ -98,7 +150,12 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
   lab.env.PATH = `${bin}:${lab.env.PATH}`;
   const configFile = join(configDir, "opencode.json");
   await writeFile(configFile, JSON.stringify({
-    plugins: [{ package: plugin, options: { fleet_directory: neutral, fleet_liaison_id: parentID } }],
+    plugins: [
+      { package: plugin, options: {
+        fleet_directory: neutral, fleet_liaison_id: parentID, fleet_attention_stale_after_ms: 2_000,
+      } },
+      { package: observerPlugin },
+    ],
     model: "codex/fixture",
     providers: {
       codex: {
@@ -108,7 +165,10 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
       },
     },
   }));
-  const environment = { FIRSTMATE_TEST_MODEL_KEY: "fixture-only", OPENCODE_CONFIG: configFile };
+  const environment = {
+    FIRSTMATE_TEST_MODEL_KEY: "fixture-only", OPENCODE_CONFIG: configFile, FIRSTMATE_OBSERVER_FILE: observedFile,
+    NODE_TLS_REJECT_UNAUTHORIZED: "0",
+  };
   server = await lab.start(environment, neutral);
   const beforeRestart = server.owner;
   let client = server.client;
@@ -126,6 +186,18 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
   try {
     const liaison = await client.session.create({ id: parentID, location: { directory: neutral }, agent: "liaison", model });
     assert.equal(liaison.id, parentID);
+    const phone = createECDH("prime256v1");
+    phone.generateKeys();
+    await client.experimental.push.device.register({
+      deviceID: "00000000-0000-4000-8000-000000000001",
+      callbackURL: `https://127.0.0.1:${relayAddress.port}/notify`,
+      expiresAt: Date.now() + 86_400_000,
+      publicKey: phone.getPublicKey("base64"),
+      platform: "android",
+      name: "Isolated fixture phone",
+      settings: { default: "attention" },
+    });
+    assert.equal((await client.experimental.push.get()).devices.length, 1);
     const stranger = await client.session.create({ location: { directory: neutral }, agent: "liaison", model });
     assert.match(String((await action(client, stranger.id, "fleet_status")).failure), /not the configured fleet liaison/);
     const plan = { slug: "release", authority: "Operator approved fixture implementation.", kind: "ship", intent: "FIRSTMATE_FLEET_SHIP" };
@@ -220,14 +292,65 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     assert.match(String((await call("fleet_dispatch", { id: captainGate.id })).failure), /captain-held/);
     const heldStatus = await call("fleet_status", { id: captainGate.id });
     assert.equal((heldStatus.captain as { reason: string }).reason, "Should the fixture release proceed? A: yes. B: no.");
+    // Close the only event-stream client before creating a native decision.
+    const closedClient = new AbortController();
+    const subscription = client.event.subscribe({ types: ["form.created"], signal: closedClient.signal })[Symbol.asyncIterator]();
+    const nextEvent = subscription.next();
+    await setTimeout(100);
+    closedClient.abort();
+    await nextEvent.catch(() => undefined);
+    const relayBeforeDecision = relayRequests.length;
     const landing = await call("fleet_land", { id: ship.id, head: ready.head });
     assert.equal(landing.state, "pending", JSON.stringify(landing));
     assert.notEqual(lab.gitAt(release, "rev-parse", "HEAD"), ready.head);
-    await server.stop();
+    await eventually(async () => {
+      assert.ok((await observed()).some((event) =>
+        event.type === "plugin" && event.id === landing.id && event.body.includes("Pending land decision")));
+      assert.ok(relayRequests.length > relayBeforeDecision, "the isolated phone relay received the closed-client form push");
+    }).catch(async (error) => {
+      t.diagnostic(JSON.stringify({ observed: await observed(), relayRequests: relayRequests.length }));
+      throw error;
+    });
+    await call("fleet_reconcile");
+    const pendingAttention = await call("fleet_attention", { state: "active", kind: "pending-decision" });
+    const pendingRecord = (pendingAttention.entries as {
+      id: string; subject: string; nativeID: string; nativeType: string; delivery: string;
+    }[]).find(({ subject }) => subject === landing.id);
+    assert.ok(pendingRecord);
+    assert.equal(pendingRecord.nativeID, landing.id);
+    assert.equal(pendingRecord.delivery, "plugin");
+    assert.equal((pendingAttention.heartbeat as { freshness: string }).freshness, "fresh");
+
+    await server.stop("SIGKILL");
+    await assert.rejects(client.session.get({ sessionID: parentID }), "a dead service has no native surface");
+    await setTimeout(2_100);
     server = await lab.start(environment, neutral);
     assert.notEqual(server.owner.pid, beforeRestart.pid);
     t.diagnostic(JSON.stringify({ privateRegistration: server.registration, beforeRestart, afterRestart: server.owner, plugin }));
     client = server.client;
+    await call("fleet_reconcile");
+    const afterRestart = await call("fleet_attention", { state: "all" });
+    const afterHeartbeat = afterRestart.heartbeat as { freshness: string; lastGap?: unknown };
+    assert.equal(afterHeartbeat.freshness, "fresh");
+    assert.ok(afterHeartbeat.lastGap, JSON.stringify(afterRestart.heartbeat));
+    const serviceGap = (afterRestart.entries as {
+      id: string; kind: string; body: string;
+    }[]).find(({ kind }) => kind === "service-gap");
+    assert.ok(serviceGap);
+    assert.match(serviceGap.body, /could not be delivered while the service was down/);
+    const observedPlugins = (await observed()).filter((event) => event.type === "plugin");
+    t.diagnostic(JSON.stringify({
+      serviceGap,
+      observedPlugins: observedPlugins.slice(-6),
+      observerLoads: (await observed()).filter((event) => event.type === "observer-loaded"),
+    }));
+    assert.ok(observedPlugins.some((event) => event.id === serviceGap.id));
+    const afterDecision = (afterRestart.entries as { id: string; kind: string; state: string }[])
+      .find(({ id }) => id === pendingRecord.id);
+    assert.equal(afterDecision?.state, "active");
+    assert.equal(afterDecision?.id, pendingRecord.id);
+    assert.equal((await observed()).filter((event) => event.type === "plugin" && event.id === landing.id).length, 1,
+      "restart replay does not emit the pending decision again");
     const after = await call("fleet_status", { id: scout.id });
     assert.equal(after.status, before.status);
     assert.equal(after.report, before.report);
@@ -319,8 +442,19 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     assert.equal(explained.head, built.head);
     const published = JSON.parse(await readFile(forge, "utf8"));
     await writeFile(forge, JSON.stringify({ ...published, conclusion: "failure" }));
+    const relayBeforeFailure = relayRequests.length;
     await superviseTwice();
     await eventually(async () => assert.equal(await alertsFor("A check failed"), 1));
+    const failedAttention = await call("fleet_attention", { state: "active", kind: "failed-check" });
+    const failedRecord = (failedAttention.entries as { id: string; subject: string; body: string }[])
+      .find(({ subject }) => subject === promotedID);
+    assert.ok(failedRecord);
+    assert.match(failedRecord.body, /A check failed on the published head/);
+    assert.equal((await observed()).filter((event) => event.type === "plugin" && event.id === failedRecord.id).length, 1);
+    assert.ok(relayRequests.length > relayBeforeFailure, "the isolated phone relay received the failed-check push");
+    await superviseTwice();
+    assert.equal((await observed()).filter((event) => event.type === "plugin" && event.id === failedRecord.id).length, 1,
+      "repeated supervision and restart reuse the same native notification id");
     await writeFile(forge, JSON.stringify({ ...published, pull: { ...published.pull, state: "closed" } }));
     await superviseTwice();
     await eventually(async () => assert.equal(await alertsFor("closed without merging"), 1));
@@ -334,6 +468,10 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     await call("fleet_feedback", { id: scout.id, source: "fixture report", text: "Preserve the release note decision." });
     await call("fleet_stow", { project: "review", note: { key: "release-note", text: "Use the existing release note." } });
     await approve(landing);
+    const resolvedDecisions = await call("fleet_attention", { state: "resolved", kind: "pending-decision" });
+    const resolvedLanding = (resolvedDecisions.entries as { id: string; clearedAt?: number }[])
+      .find(({ id }) => id === pendingRecord.id);
+    assert.ok(resolvedLanding?.clearedAt);
     assert.equal(lab.gitAt(release, "rev-parse", "HEAD"), ready.head);
     const landed = await call("fleet_status", { id: ship.id });
     assert.equal(landed.status, "cleaned", JSON.stringify(landed));

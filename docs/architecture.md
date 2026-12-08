@@ -13,6 +13,7 @@ Ships and single-project workers use the ordinary `build` agent; fleet scouts us
 ## Ownership
 
 - `src/domain/workers.ts` owns creation, reconciliation, notifications, and confirmation-gated landing transitions.
+- `src/domain/attention.ts` owns durable attention records, stable dedupe identities, service heartbeat/gap records, and the native push delivery boundary.
 - `src/ports/` defines the three boundaries: `AgentRuntime`, `WorkspaceProvider`, and `StateStore`.
 - `src/adapters/opencode2/` implements those boundaries using the published plugin and SDK contracts, Git, and `gh-axi`.
 - `src/prompts/` contains role instructions and the evidence-bound completion notice.
@@ -33,6 +34,13 @@ A clean or dirty worktree can be reported as settled; landing checks cleanliness
 Successful completion is keyed by the worker's final assistant message rather than an idle event.
 A recorded failed or interrupted turn leaves the worker paused and sends its observed outcome to the liaison.
 The native prompt ID for the parent wake combines the worker and completion IDs, so repeating an admission cannot enqueue another wake for that turn.
+
+Attention records use stable `attn_…` IDs derived from kind, subject, and condition key, so repeated events and restart replay reuse the same record.
+Pending decisions and failed checks are delivered through OpenCode's native experimental push API.
+Native form/permission notifications are observed, and pending-decision pushes reuse the native form id so a native notification with that id is replaced rather than duplicated.
+A decision or recovered check resolves its record and clears the native notification.
+Heartbeat records are refreshed at startup, recovery, and scheduled supervision; a stale heartbeat can only be reported after the service returns, never while it is down.
+The OC2 plugin contains no ntfy, Herdr, OS-notification, webhook, or external-watchdog transport.
 
 Fleet notices carry the worker's report with deterministic branch, HEAD, changed files, commits, validation receipts, and caveats.
 Single-project notices can add liaison-model prose, with a deterministic fallback.

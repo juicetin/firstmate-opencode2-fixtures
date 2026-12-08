@@ -20,6 +20,7 @@ import {
 import type {
   ImportedMergeEvidence, MergeHandoff, MergeHandoffRequest, MergeOutcome,
 } from "./merge-handoff.ts";
+import type { Attention, AttentionKind, AttentionState } from "./attention.ts";
 import type { WorkerRecord } from "./record.ts";
 import type { Serial } from "./serial.ts";
 import type { Workers } from "./workers.ts";
@@ -185,11 +186,12 @@ export class Fleet {
   private readonly platform: Platform;
   private readonly memoryBudget: number;
   private readonly memoryPassHorizon: boolean;
+  private readonly nativeAttention?: Attention;
 
   constructor(
     parentID: string, location: { directory: string; projectID: string }, runtime: AgentRuntime,
     workers: StateStore, records: Records, serial: Serial, platform: Platform,
-    memory: { budget?: number; passHorizon?: boolean } = {},
+    memory: { budget?: number; passHorizon?: boolean } = {}, attention?: Attention,
   ) {
     this.parentID = parentID;
     this.location = location;
@@ -200,6 +202,7 @@ export class Fleet {
     this.platform = platform;
     this.memoryBudget = memory.budget ?? 7_500;
     this.memoryPassHorizon = memory.passHorizon ?? false;
+    this.nativeAttention = attention;
   }
 
   async requireLiaison(parentID: string) {
@@ -829,6 +832,7 @@ export class Fleet {
   }
 
   async supervise() {
+    await this.heartbeat();
     const workers = (await this.workers.list()).filter((worker) =>
       worker.parentID === this.parentID && worker.contract && worker.status !== "cleaned");
     const results = await Promise.allSettled(workers.map(async ({ id, status, contract }) => {
@@ -963,16 +967,22 @@ export class Fleet {
         this.captainStatusRecord(id), this.captainVerifyResult(id),
         this.records.get<UsageAdmission>(admissionKey(id)),
       ]);
+      const [attention, heartbeat] = await Promise.all([
+        this.nativeAttention?.list({ state: "all", subject: id }),
+        this.nativeAttention?.heartbeatStatus(),
+      ]);
       return {
         ...this.taskView(task, worker, true, admission), pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence,
-        captainStatus, captainVerification,
+        captainStatus, captainVerification, attention, heartbeat,
       };
     }
     if (cursor && !/^ses_[a-f0-9]{32}$/.test(cursor)) throw new Error("Supply a cursor from the preceding fleet page.");
     const count = Math.min(100, Math.max(1, limit));
-    const [tasks, projects, posture, captain] = await Promise.all([
+    const [tasks, projects, posture, captain, attention, heartbeat] = await Promise.all([
       this.records.list<Task>("tasks/", count + 1, cursor), this.records.list<Project>("projects/"), this.posture(),
       this.captainBoard(),
+      this.nativeAttention?.list({ state: "active", limit: 20 }),
+      this.nativeAttention?.heartbeatStatus(),
     ]);
     const rows = await Promise.all(tasks.slice(0, count).map(async (task) => {
       const [worker, admission] = await Promise.all([this.workers.get(task.id), this.records.get<UsageAdmission>(admissionKey(task.id))]);
@@ -980,8 +990,20 @@ export class Fleet {
     }));
     return {
       liaison: parentID, posture, maintenance: await this.records.get<Maintenance>("maintenance"), projects, total: cursor || tasks.length > count ? undefined : tasks.length,
-      next: tasks.length > count ? rows.at(-1)?.id : undefined, tasks: rows, captain,
+      next: tasks.length > count ? rows.at(-1)?.id : undefined, tasks: rows, captain, attention, heartbeat,
     };
+  }
+
+  async attentionStatus(
+    parentID: string,
+    options: { state?: AttentionState | "all"; kind?: AttentionKind; limit?: number } = {},
+  ) {
+    await this.requireLiaison(parentID);
+    const [entries, heartbeat] = await Promise.all([
+      this.nativeAttention?.list(options) ?? [],
+      this.nativeAttention?.heartbeatStatus(),
+    ]);
+    return { entries, heartbeat };
   }
 
   async history(parentID: string, includeForge = false) {
@@ -997,6 +1019,8 @@ export class Fleet {
       open: decisions.filter(({ state }) => state === "pending" || state === "applying").map((entry) => this.summary(entry)),
       recent: decisions.slice(0, 20).map((entry) => this.summary(entry)),
       fleet, enriched, captain: "tasks" in fleet ? fleet.captain : undefined,
+      attention: await this.nativeAttention?.list({ state: "active", limit: 20 }),
+      heartbeat: await this.nativeAttention?.heartbeatStatus(),
     };
   }
 
@@ -1418,10 +1442,17 @@ export class Fleet {
       await this.requireLiaison(parentID);
       const decision = await this.records.get<Decision>(decisionKey(id));
       if (!decision || decision.parentID !== parentID) return;
-      if (decision.state !== "pending" && decision.state !== "applying") return decision;
+      if (decision.state !== "pending" && decision.state !== "applying") {
+        await this.closeDecisionAttention(decision);
+        return decision;
+      }
       const answer = decision.authority === "standing" ? "approve" : await this.platform.form(decision);
       if (answer === "pending") return decision;
-      if (answer === "decline") return this.saveDecision({ ...decision, state: "declined" });
+      if (answer === "decline") {
+        const declined = await this.saveDecision({ ...decision, state: "declined" });
+        await this.closeDecisionAttention(declined);
+        return declined;
+      }
       const operation = typeof answer === "object" && decision.operation.kind === "review"
         ? { ...decision.operation, feedback: answer.feedback } : decision.operation;
       const applying = await this.saveDecision({ ...decision, operation, state: "applying", error: undefined });
@@ -1440,6 +1471,8 @@ export class Fleet {
 
   async recover() {
     await this.requireLiaison(this.parentID);
+    await this.nativeAttention?.replay().catch(() => undefined);
+    await this.heartbeat();
     const [projects, tasks, decisions, workers, validations] = await Promise.all([
       this.records.list<Project>("projects/"), this.records.list<Task>("tasks/"), this.records.list<Decision>("decisions/"),
       this.workers.list(), this.records.list<Validation>("validation/"),
@@ -1460,6 +1493,22 @@ export class Fleet {
     }
     await Promise.allSettled(tasks.filter((task) => task.captain?.active && task.captain.prPolicy).map((task) =>
       this.settlePrForTask(this.parentID, task.id, task.captain!.prPolicy!.url)));
+    for (const decision of decisions) {
+      if (decision.state === "pending" || decision.state === "applying") {
+        await this.openDecisionAttention(decision);
+      } else {
+        await this.closeDecisionAttention(decision);
+      }
+    }
+    await this.heartbeat();
+  }
+
+  private async heartbeat() {
+    try {
+      await this.nativeAttention?.beat();
+    } catch {
+      // Attention must not block reconciliation or scheduled supervision.
+    }
   }
 
   private scoutReport(worker?: WorkerRecord) {
@@ -1842,9 +1891,13 @@ export class Fleet {
   private async applyDecision(decision: Decision) {
     try {
       await this.apply(decision.operation, decision.id);
-      return this.saveDecision({ ...decision, state: "applied", error: undefined });
+      const applied = await this.saveDecision({ ...decision, state: "applied", error: undefined });
+      await this.closeDecisionAttention(applied);
+      return applied;
     } catch (error) {
-      return this.saveDecision({ ...decision, state: "stale", error: errorText(error) });
+      const stale = await this.saveDecision({ ...decision, state: "stale", error: errorText(error) });
+      await this.closeDecisionAttention(stale);
+      return stale;
     }
   }
 
@@ -1857,6 +1910,7 @@ export class Fleet {
       await this.saveDecision(decision);
       await this.platform.form(decision);
     });
+    await this.openDecisionAttention(decision);
     return decision;
   }
 
@@ -1864,6 +1918,33 @@ export class Fleet {
     const saved = { ...decision, updatedAt: Date.now() };
     await this.records.set(decisionKey(decision.id), saved);
     return saved;
+  }
+
+  private async openDecisionAttention(decision: Decision) {
+    try {
+      const operation = decision.operation;
+      const subject = "taskID" in operation ? operation.taskID : operation.kind;
+      await this.nativeAttention?.raise({
+        kind: "pending-decision",
+        subject: decision.id,
+        key: "form",
+        sessionID: decision.parentID,
+        title: `Firstmate decision: ${operation.kind}`,
+        body: `Pending ${operation.kind} decision for ${subject}. Open the native form to answer it.`,
+        attention: true,
+        nativeID: decision.id,
+      });
+    } catch {
+      // Attention observation must not block the native decision itself.
+    }
+  }
+
+  private async closeDecisionAttention(decision: Decision) {
+    try {
+      await this.nativeAttention?.resolveSubject(decision.id, ["pending-decision"]);
+    } catch {
+      // The native form is also cleared by OpenCode when it is answered.
+    }
   }
 
   private async saveTask(task: Task) {

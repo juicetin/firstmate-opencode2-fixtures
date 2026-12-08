@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentRuntime, ModelSelection, RuntimeEvent, SessionIdentity } from "../ports/agent-runtime.ts";
 import type { StateStore } from "../ports/state-store.ts";
+import type { AttentionKind, AttentionSink } from "./attention.ts";
 import { ReviewMismatchError } from "../ports/workspace-provider.ts";
 import type { LandingPlan, ValidationResult, WorkspaceProvider, WorkspaceState } from "../ports/workspace-provider.ts";
 import { completionNotice } from "../prompts/completion.ts";
@@ -45,14 +46,16 @@ export class Workers {
   private readonly store: StateStore;
   private readonly serial: Serial;
   private readonly fleet?: FleetWorkerPolicy;
+  private readonly attention?: AttentionSink;
 
-  constructor(scope: Scope, runtime: AgentRuntime, workspaces: WorkspaceProvider, store: StateStore, serial: Serial, fleet?: FleetWorkerPolicy) {
+  constructor(scope: Scope, runtime: AgentRuntime, workspaces: WorkspaceProvider, store: StateStore, serial: Serial, fleet?: FleetWorkerPolicy, attention?: AttentionSink) {
     this.scope = scope;
     this.runtime = runtime;
     this.workspaces = workspaces;
     this.store = store;
     this.serial = serial;
     this.fleet = fleet;
+    this.attention = attention;
   }
 
   async requireLiaison(parentID: string): Promise<void> {
@@ -501,6 +504,7 @@ export class Workers {
     if (!this.matches(worker, session) || session.archived || !workspace) {
       return this.stale(worker);
     }
+    if (worker.status === "stale") await this.resolveAttention(worker, ["worker-stale"]);
     const lastObservedHead = workspace.head;
     if (session.cancelledNotice && !session.busy && !session.background.length) {
       return this.deliver(await this.save(worker, {
@@ -516,9 +520,11 @@ export class Workers {
       const running = session.background.slice().sort();
       const background = JSON.stringify(worker.background ?? []) === JSON.stringify(running) ? worker.background : running;
       const active = await this.save(worker, { status: "running", lastObservedHead, background, error: undefined });
+      await this.resolveAttention(active, ["worker-unsettled"]);
       if (Date.now() - (active.admittedAt ?? active.createdAt) < stuckAfterMs) return active;
       return this.alert(active, `stuck:${active.admittedAt}`,
-        "The worker has not settled its turn for 30 minutes and may be stuck. Inspect it before deciding to steer or interrupt.");
+        "The worker has not settled its turn for 30 minutes and may be stuck. Inspect it before deciding to steer or interrupt.",
+        "worker-stuck");
     }
     if (!session.outcome || !session.turnID || !session.idleAt ||
       worker.admittedAt === undefined || session.idleAt < worker.admittedAt) {
@@ -527,7 +533,8 @@ export class Workers {
       });
       if (Date.now() - (paused.admittedAt ?? paused.createdAt) < unsettledGraceMs) return paused;
       return this.alert(paused, `unsettled:${paused.admittedAt}`,
-        "The worker is idle without a settled turn. Inspect it before deciding to steer.");
+        "The worker is idle without a settled turn. Inspect it before deciding to steer.",
+        "worker-unsettled");
     }
     const status = session.outcome === "succeeded" ? "complete" : "paused";
     const error = status === "paused" ? `Worker execution ${session.outcome}.` : undefined;
@@ -550,6 +557,15 @@ export class Workers {
   }
 
   private async settle(worker: WorkerRecord): Promise<WorkerRecord> {
+    const outcome = worker.completion?.outcome;
+    if (outcome === "failed" || outcome === "interrupted") {
+      await this.resolveAttention(worker, ["worker-stuck", "worker-unsettled", "worker-stale"]);
+      worker = await this.alert(worker, `failed:${worker.completion!.turnID}`,
+        `Worker execution ${outcome}. Inspect the retained result before deciding to steer or recover.`,
+        "worker-failed", false);
+    } else if (outcome === "succeeded") {
+      await this.resolveAttention(worker, ["worker-stuck", "worker-unsettled", "worker-stale", "worker-failed"]);
+    }
     worker = await this.notify(worker);
     // Review workers are no longer refreshed, so a pending wake must be sent first.
     const published = worker.status === "complete" && worker.completion?.wake !== "pending" &&
@@ -579,18 +595,45 @@ export class Workers {
   private async stale(worker: WorkerRecord) {
     const stale = await this.save(worker, { status: "stale", error: "Worker session, location or branch no longer matches the registry." });
     return this.alert(stale, `stale:${stale.recoveryAt ?? 0}`,
-      "The worker session is missing or its location or branch changed. Recovery and retirement need explicit authority.");
+      "The worker session is missing or its location or branch changed. Recovery and retirement need explicit authority.",
+      "worker-stale");
   }
 
-  private async alert(worker: WorkerRecord, key: string, text: string): Promise<WorkerRecord> {
-    if (!this.fleet || worker.alerted === key) return worker;
+  private async alert(
+    worker: WorkerRecord, key: string, text: string, kind: AttentionKind, notifyParent = true,
+  ): Promise<WorkerRecord> {
+    if (worker.alerted === key || (!this.fleet && !this.attention)) return worker;
+    let failure: unknown;
+    if (notifyParent && this.fleet) {
+      try {
+        await this.requireLiaison(worker.parentID);
+        await this.runtime.prompt(worker.parentID, messageID(`alert:${worker.id}:${key}`),
+          `Firstmate worker alert: ${worker.id}\n${text}`, "queue");
+      } catch (error) {
+        failure = error;
+      }
+    }
+    if (this.attention) {
+      try {
+        await this.attention.raise({
+          kind, subject: worker.id, key, sessionID: worker.parentID,
+          title: `Firstmate: ${kind.replaceAll("-", " ")}`,
+          body: `${worker.id}\n${text}`,
+          attention: true,
+        });
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure) return this.save(worker, { error: `Worker alert pending: ${errorText(failure)}` });
+    return this.save(worker, { alerted: key });
+  }
+
+  private async resolveAttention(worker: WorkerRecord, kinds: readonly AttentionKind[]) {
     try {
-      await this.requireLiaison(worker.parentID);
-      await this.runtime.prompt(worker.parentID, messageID(`alert:${worker.id}:${key}`),
-        `Firstmate worker alert: ${worker.id}\n${text}`, "queue");
-      return this.save(worker, { alerted: key });
-    } catch (error) {
-      return this.save(worker, { error: `Worker alert pending: ${errorText(error)}` });
+      await this.attention?.resolveSubject(worker.id, kinds);
+    } catch {
+      // Attention reconciliation must not block worker lifecycle recovery.
     }
   }
 
@@ -603,28 +646,46 @@ export class Workers {
       .catch(async (error: unknown) => {
         if (published && error instanceof ReviewMismatchError) {
           await this.alert(worker, `mismatch:${head}`,
-            "The pull request no longer matches the published head or base, so its checks and reviews are not being observed. Inspect it on GitHub.");
+            "The pull request no longer matches the published head or base, so its checks and reviews are not being observed. Inspect it on GitHub.",
+            "pull-request");
         }
         throw error;
       });
     if (!published) return { worker, review };
     if (review.mergedHead) {
+      await this.resolveAttention(worker, ["failed-check", "pull-request"]);
       worker = await this.alert(worker, `merged:${head}`,
-        "The pull request was merged on GitHub. Request fleet_land to confirm the result and clean up.");
+        "The pull request was merged on GitHub. Request fleet_land to confirm the result and clean up.",
+        "pull-request");
     } else if (review.open) {
       worker = await this.save(worker, { status: "review", error: undefined });
-      const failed = review.checks.some(({ result }) => !unfailedChecks.has(result));
-      if (failed || review.changesRequested) {
-        worker = await this.alert(worker, `review:${head}:${failed}:${!!review.changesRequested}`, [
-          ...(failed ? ["A check failed on the published head."] : []),
+      const failedChecks = review.checks.filter(({ result }) => !unfailedChecks.has(result))
+        .map(({ name }) => name).sort();
+      if (failedChecks.length) {
+        const key = `review:${head}:failed-check`;
+        worker = await this.alert(worker, key, [
+          "A check failed on the published head.",
           ...(review.changesRequested ? ["A reviewer requested changes."] : []),
           "Read fleet_forge before deciding whether to steer. This notice grants no authority.",
-        ].join(" "));
+        ].join(" "), "failed-check");
+      } else {
+        await this.resolveAttention(worker, ["failed-check"]);
+        if (review.changesRequested) {
+          const key = `review:${head}:changes-requested`;
+          worker = await this.alert(worker, key, [
+            "A reviewer requested changes.",
+            "Read fleet_forge before deciding whether to steer. This notice grants no authority.",
+          ].join(" "), "pull-request");
+        } else {
+          await this.resolveAttention(worker, ["pull-request"]);
+        }
       }
     } else {
+        await this.resolveAttention(worker, ["failed-check", "pull-request"]);
         worker = await this.save(worker, { status: "closed", error: "The pull request was closed without merging." });
         worker = await this.alert(worker, `closed:${publication.receipt.head}`,
-          "The pull request was closed without merging. Reopen it or request retirement of the workspace.");
+          "The pull request was closed without merging. Reopen it or request retirement of the workspace.",
+          "pull-request");
     }
     return { worker, review };
   }

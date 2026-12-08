@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Fleet } from "../../domain/fleet.ts";
 import type { Project, ProjectPolicy } from "../../domain/fleet-records.ts";
 import { Workers } from "../../domain/workers.ts";
+import { attentionHook, createAttention } from "./attention.ts";
 import { command, exitCode, git } from "./git.ts";
 import { drivePipeline, inspectPipeline } from "./pipeline.ts";
 import { readQuotaSnapshot } from "./quota.ts";
@@ -65,7 +66,7 @@ const github = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\
 const tools = [
   "fleet_project", "fleet_intake", "fleet_dispatch", "fleet_status", "fleet_hold", "fleet_unblock", "fleet_steer",
   "fleet_promote", "fleet_land", "fleet_publish", "fleet_forge", "fleet_pipeline", "fleet_decision", "fleet_posture",
-  "fleet_ahoy", "fleet_stow", "fleet_reconcile", "fleet_feedback", "fleet_validate", "fleet_validate_answer", "fleet_validate_resume",
+  "fleet_ahoy", "fleet_attention", "fleet_stow", "fleet_reconcile", "fleet_feedback", "fleet_validate", "fleet_validate_answer", "fleet_validate_resume",
   "fleet_interrupt", "fleet_recover_worker", "fleet_validate_release", "fleet_retire",
   "fleet_stow_sweep", "fleet_memory_import", "fleet_handoff", "fleet_feedback_ingest", "fleet_feedback_route",
   "fleet_stow_budget", "fleet_review_artifact", "fleet_feedback_import",
@@ -176,6 +177,21 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
     if (exitCode(error) !== 128) throw error;
   }
 
+  const staleAfter = ctx.options.fleet_attention_stale_after_ms;
+  const attention = createAttention(ctx, records, openCodeSerial, {
+    liaisonID: parentID,
+    sessionID: parentID,
+    directory,
+    version: ctx.app.version,
+    pid: process.pid,
+    startedAt: Date.now(),
+    staleAfterMs: typeof staleAfter === "number" && Number.isFinite(staleAfter) && staleAfter >= 100
+      ? staleAfter : undefined,
+  });
+  await ctx.experimental.push.hook("send", attentionHook(attention, report, async (event) => {
+    if (event.type !== "form") return true;
+    return !!await records.get(`decisions/${event.id}`);
+  }));
   const location = { directory, projectID: ctx.location.project.id };
   const supervisorID = `ses_${createHash("sha256").update(`${supervisor}:${parentID}`).digest("hex").slice(0, 32)}`;
   const schedule = () => openCodeSerial.run(`${supervision}:${parentID}`, async () => {
@@ -264,7 +280,7 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
         repoRoot: project.root, projectID: project.projectID, origin: project.origin,
         upstream: project.forge === "github" ? project.origin : undefined,
       };
-      return new Workers(scope, runtime, new OpenCode2Worktrees(ctx, scope, () => runtime.client()), store, openCodeSerial, fleet);
+      return new Workers(scope, runtime, new OpenCode2Worktrees(ctx, scope, () => runtime.client()), store, openCodeSerial, fleet, attention);
     },
     quota: (selection) => readQuotaSnapshot(directory, selection),
     async pipeline(worker, run) {
@@ -304,7 +320,7 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
     budget: typeof ctx.options.fleet_memory_budget === "number" && Number.isInteger(ctx.options.fleet_memory_budget) &&
       ctx.options.fleet_memory_budget > 0 ? ctx.options.fleet_memory_budget : undefined,
     passHorizon: ctx.options.fleet_memory_pass_horizon === true,
-  });
+  }, attention);
   await ctx.agent.transform((editor) => {
     editor.update("liaison", (agent) => {
       agent.name = Agent.Name.make("liaison");
@@ -393,6 +409,16 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
       (id, args) => fleet.changePosture(id, args.posture, args.until, args.land));
     add("fleet_ahoy", "Read recent decisions, unresolved approvals and task outcomes; optionally enrich from GitHub.",
       Schema.Struct({ forge: Schema.optionalKey(Schema.Boolean) }), (id, args) => fleet.history(id, args.forge));
+    add("fleet_attention", "Read durable native attention records, delivery state, and the service/liaison heartbeat.",
+      Schema.Struct({
+        state: Schema.optionalKey(Schema.Literals(["active", "resolved", "all"])),
+        kind: Schema.optionalKey(Schema.Literals([
+          "pending-decision", "worker-stuck", "worker-unsettled", "worker-stale", "worker-failed",
+          "failed-check", "pull-request", "service-gap",
+        ])),
+        limit: Schema.optionalKey(Schema.Int),
+      }),
+      (id, args) => fleet.attentionStatus(id, args));
     add("fleet_stow", "Save or list keyed operator or project memory, or read its cold archive.",
       Schema.Struct({ project: Schema.optionalKey(short),
         note: Schema.optionalKey(Schema.Struct({ key: short, text, tier: Schema.optionalKey(memoryTier) })),
@@ -499,8 +525,14 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
   };
   void runtime.events(shutdown.signal, dispatch).catch(report);
   void (async () => {
-    for await (const event of ctx.event.subscribe({ signal: shutdown.signal, types: ["form.replied", "form.cancelled"] })) {
-      if (event.data.sessionID === parentID) void fleet.decision(parentID, event.data.id).catch(report);
+    for await (const event of ctx.event.subscribe({
+      signal: shutdown.signal, types: ["form.replied", "form.cancelled", "permission.replied"],
+    })) {
+      if (event.type === "permission.replied") {
+        void attention.resolveNative(event.data.requestID).catch(report);
+      } else if (event.data.sessionID === parentID) {
+        void fleet.decision(parentID, event.data.id).catch(report);
+      }
     }
   })().catch(report);
   setImmediate(() => {
@@ -508,5 +540,8 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
     void fleet.recover().catch(report);
     void schedule().catch(report);
   });
-  return () => shutdown.abort();
+  return async () => {
+    shutdown.abort();
+    await attention.stop().catch(() => undefined);
+  };
 }
