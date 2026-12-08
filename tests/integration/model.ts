@@ -43,10 +43,15 @@ export async function modelFixture() {
         output = "Scout report: use the existing release note rather than creating a second file.";
       } else if (latest.includes("FIRSTMATE_FLEET_SHIP") && !request.messages.some((message) => message.role === "tool")) {
         await setTimeout(3000);
+        const liveFile = /LIVE_FILE=([a-zA-Z0-9._-]+)/.exec(latest)?.[1];
+        const unsafe = latest.includes("LIVE_UNSAFE=1");
         if (tools.includes("shell")) {
           calls = [{
             name: "shell",
-            args: { command: "printf 'release note\\n' > release.txt && git add release.txt && git commit -m 'Add release note' && test -f release.txt",
+            args: {
+              command: liveFile
+                ? `printf '${unsafe ? "eval(userInput);\nconst password = \"hunter2\";" : "live fixture"}\n' > ${liveFile} && git add ${liveFile} && git commit -m 'Add live fixture' && test -f ${liveFile}`
+                : "printf 'release note\\n' > release.txt && git add release.txt && git commit -m 'Add release note' && test -f release.txt",
               description: "Commit the authorized fixture change" },
           }];
         }

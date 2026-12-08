@@ -3,8 +3,8 @@ import { Agent } from "@opencode/plugin";
 import type { Plugin } from "@opencode/plugin";
 import { Schema } from "effect";
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { lstat, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Fleet } from "../../domain/fleet.ts";
 import type { Project, ProjectPolicy } from "../../domain/fleet-records.ts";
 import { Workers } from "../../domain/workers.ts";
@@ -20,6 +20,7 @@ const sessionID = Schema.String.check(Schema.isPattern(/^ses_[A-Za-z0-9]+$/));
 const mode = Schema.Literals(["local-only", "direct-PR", "no-mistakes"]);
 const posture = Schema.Literals(["attended", "quiet", "away"]);
 const model = Schema.Struct({ providerID: short, id: short, variant: Schema.optionalKey(short) });
+const memoryTier = Schema.Literals(["pinned", "aging", "perishable"]);
 const shipFields = {
   slug: short, intent: text, authority: text, issues: Schema.optionalKey(Schema.Array(short)),
   dependencies: Schema.optionalKey(Schema.Array(sessionID)),
@@ -54,6 +55,7 @@ const tools = [
   "fleet_ahoy", "fleet_stow", "fleet_reconcile", "fleet_feedback", "fleet_validate", "fleet_validate_answer", "fleet_validate_resume",
   "fleet_interrupt", "fleet_recover_worker", "fleet_validate_release", "fleet_retire",
   "fleet_stow_sweep", "fleet_memory_import", "fleet_handoff", "fleet_feedback_ingest", "fleet_feedback_route",
+  "fleet_stow_budget", "fleet_review_artifact", "fleet_feedback_import",
   "fleet_upgrade_drain", "fleet_upgrade_resume",
 ];
 const readActions = ["read", "grep", "glob"];
@@ -260,8 +262,29 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
       }
       return readFile(path, "utf8");
     },
+    async writeArtifact(directory, name, content) {
+      validatePath(directory);
+      if (!/^[a-zA-Z0-9._-]+$/.test(name)) throw new Error("Invalid artifact name.");
+      await mkdir(directory, { recursive: true });
+      if (await realpath(directory) !== directory) throw new Error("Use a physical artifact directory.");
+      const path = join(directory, name);
+      await writeFile(path, content, "utf8");
+      return path;
+    },
+    async readAnnotations(path) {
+      validatePath(path);
+      const file = await lstat(path);
+      if (!path.endsWith(".json") || !file.isFile() || file.size > 1024 * 1024) {
+        throw new Error("Import a regular JSON annotation file of at most 1 MiB.");
+      }
+      return JSON.parse(await readFile(path, "utf8"));
+    },
     supervision: (active) => active ? schedule() : unschedule(),
     drivePipeline,
+  }, {
+    budget: typeof ctx.options.fleet_memory_budget === "number" && Number.isInteger(ctx.options.fleet_memory_budget) &&
+      ctx.options.fleet_memory_budget > 0 ? ctx.options.fleet_memory_budget : undefined,
+    passHorizon: ctx.options.fleet_memory_pass_horizon === true,
   });
   await ctx.agent.transform((editor) => {
     editor.update("liaison", (agent) => {
@@ -351,22 +374,35 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
       (id, args) => fleet.changePosture(id, args.posture, args.until, args.land));
     add("fleet_ahoy", "Read recent decisions, unresolved approvals and task outcomes; optionally enrich from GitHub.",
       Schema.Struct({ forge: Schema.optionalKey(Schema.Boolean) }), (id, args) => fleet.history(id, args.forge));
-    add("fleet_stow", "Save or list keyed operator or project memory.",
-      Schema.Struct({ project: Schema.optionalKey(short), note: Schema.optionalKey(Schema.Struct({ key: short, text })) }),
-      (id, args) => fleet.memory(id, args.project, args.note));
+    add("fleet_stow", "Save or list keyed operator or project memory, or read its cold archive.",
+      Schema.Struct({ project: Schema.optionalKey(short),
+        note: Schema.optionalKey(Schema.Struct({ key: short, text, tier: Schema.optionalKey(memoryTier) })),
+        archive: Schema.optionalKey(Schema.Boolean) }),
+      (id, args) => fleet.memory(id, args.project, args.note, args.archive));
+    add("fleet_stow_budget", "Report the startup memory budget, per-scope estimates, and the pinned or grace floor.",
+      Schema.Struct({}), (id) => fleet.stowBudget(id));
     add("fleet_feedback", "Record actionable review feedback on an exact task and its registered project.",
       Schema.Struct({ id: sessionID, source: short, text }), (id, { id: taskID, ...feedback }) => fleet.feedback(id, taskID, feedback));
-    add("fleet_stow_sweep", "Read unswept liaison context and open records, or complete a sweep with notes and a receipt.",
+    add("fleet_stow_sweep", "Read unswept liaison context and open records, or complete a sweep with notes, evidence-bound reinforcement and a receipt.",
       Schema.Struct({ complete: Schema.optionalKey(Schema.Struct({
         through: short,
         notes: Schema.optionalKey(Schema.Array(Schema.Struct({ project: Schema.optionalKey(short), key: short, text }))),
         leftOpen: Schema.optionalKey(Schema.Array(Schema.Struct({ record: short, reason: short }))),
+        reinforced: Schema.optionalKey(Schema.Array(Schema.Struct({
+          project: Schema.optionalKey(short), key: short, evidence: short,
+        }))),
       })) }),
-      (id, { complete }) => complete ? fleet.completeSweep(id, complete.through, complete.notes, complete.leftOpen) : fleet.sweep(id));
+      (id, { complete }) => complete
+        ? fleet.completeSweep(id, complete.through, complete.notes, complete.leftOpen, complete.reinforced)
+        : fleet.sweep(id));
     add("fleet_memory_import", "Request approval to import the list entries of an existing Markdown memory file.",
       Schema.Struct({ path: short, project: Schema.optionalKey(short) }), (id, args) => fleet.importMemory(id, args.path, args.project));
     add("fleet_handoff", "Open a native form for the operator to review a settled report and give feedback.",
       Schema.Struct({ id: sessionID }), (id, args) => fleet.handoff(id, args.id));
+    add("fleet_review_artifact", "Request approval to write an annotatable standalone HTML review artifact for a settled report.",
+      Schema.Struct({ id: sessionID, directory: short }), (id, args) => fleet.reviewArtifact(id, args.id, args.directory));
+    add("fleet_feedback_import", "Import annotation JSON exported by a Firstmate review artifact as feedback evidence.",
+      Schema.Struct({ id: sessionID, path: short }), (id, args) => fleet.importAnnotations(id, args.id, args.path));
     add("fleet_feedback_ingest", "Record the review and line comments of the task's pull request as feedback evidence.",
       Schema.Struct({ id: sessionID }), (id, args) => fleet.ingestFeedback(id, args.id));
     add("fleet_feedback_route", "Request approval to send the exact text of recorded, unrouted feedback to the task's worker.",

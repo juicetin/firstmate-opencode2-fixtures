@@ -13,6 +13,8 @@ OpenCode's [server plugin reference](https://opencode.ai/docs/build/plugins/serv
 | Background | `ctx.session.hook("experimental.idle", …)` carries `background` entries for shell, subagent, Code Mode, image and video. Its declared kind union is typechecked. The hook precedes actual idle, and does not run on all interruption or recovery paths. The current service's SDK exposes `session.active`, `session.inbox.list`, and `experimental.job.list` including descendants; the plugin context does not expose them. |
 | Compaction | The `compaction` hook receives the mutable model `system` array and exact `sessionID` and `agent`. The plugin appends one system text part for the owning liaison. |
 | Durable storage | `ctx.storage` exposes `get`, `set`, `remove` and paged `scan`. Registry writes compare revisions inside one service process. |
+| Pipeline status | `no-mistakes axi status` omits `current_branch` while a run is active; the adapter validates the run's own branch instead. A run with no `current_branch` key is still exact-branch evidence because the run record carries the branch. |
+| Subprocess working directory | The adapter sets `PWD` to the requested `cwd` for child commands. Go and some Node CLIs trust `PWD` over the kernel working directory; without this a pipeline or Git command can inspect the service's checkout instead of the worker's. |
 
 The OpenCode SDK is the official implementation for native API reads.
 Effect Schema is the published plugin's schema dependency and defines the tool inputs.

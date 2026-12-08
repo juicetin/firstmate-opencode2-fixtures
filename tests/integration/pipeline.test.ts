@@ -33,18 +33,18 @@ const finding = { id: "r1", severity: "error", file: "feature.txt", action: "ask
 const print = (value) => console.log(encode(value));
 const mode = fs.existsSync(path) ? fs.readFileSync(path, "utf8") : "";
 const runInfo = (state) => ({
-  id, branch, status: "running", head: head.slice(0, 8),
+  id, branch, status: "running", head: (state === "green" ? submitted : head).slice(0, 8),
   ...(state === "green" ? { pr: "https://github.com/fixture/pipeline/pull/1" } : {}),
   steps: [{step: state === "gate" ? "review" : "ci", status: state === "gate" ? "awaiting_approval" : "running"}],
 });
 const branchSync = {
   local: {branch, head: submitted},
-  pipeline: {run: id, submitted_head: submitted, current_head: head, pushed_head: mode === "green" ? head : ""},
+  pipeline: {run: id, submitted_head: submitted, current_head: mode === "green" ? submitted : head, pushed_head: ""},
 };
 if (args.includes("--yes") || args.includes("-y")) process.exit(2);
 if (args[1] === "status") {
   if (!mode) print({current_branch: branch, runs_on_current_branch: 0});
-  else print({current_branch: branch, run: runInfo(mode), branch_sync: branchSync});
+  else print({run: runInfo(mode), ...(mode === "green" ? {} : {branch_sync: branchSync})});
 } else if (args[1] === "run" || args[1] === "respond") {
   fs.appendFileSync(eventPath, JSON.stringify(args) + "\\n");
   if (args[1] === "respond") {

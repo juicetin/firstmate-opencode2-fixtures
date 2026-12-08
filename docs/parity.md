@@ -23,23 +23,23 @@ An **implemented** item needs runnable evidence for the stated outcome.
 | Exact steering | Implemented | The fleet test observes the message in only the selected child's transcript and replays its admission key; exact location and scope are checked before input. |
 | Background and failure handling | Implemented | The suites exercise native shell and descendant jobs, failures, interrupted-run restart and approved recreation of a missing session; unit tests cover one liaison alert for a missing or silent worker. |
 | Decisions and notices | Implemented | The fleet test checks wrong-session form reply, stale posture decision, pending form across restart, and one wake per settled worker. |
-| Away and quiet | In progress | The native test observes quiet suppression and a stale posture form, and the unit test refuses an expired away grant; away grant expiry and scheduled authority still need an end-to-end run. |
+| Away and quiet | Implemented | `tests/integration/posture.test.ts` restarts the real service with a durable away grant, runs scheduled supervision before and after expiry, and proves the expired grant cannot land or create a decision; the existing native and unit tests cover quiet suppression and stale posture forms. |
 | Ahoy | Implemented | The fleet run shows the open decision and recent task outcomes after restart through `fleet_ahoy`. |
 | Bearings | Implemented | The fleet run returns bounded status across both projects; forge enrichment is opt-in and depends on readable GitHub policy. |
-| Stow | In progress | The maintenance run imports list entries after approval, loads operator memory into the liaison, and completes a paged sweep of its context with notes and a receipt. Legacy memory tiers, decay, the startup budget, the cold archive and the remote-lead cascade are not implemented. |
+| Stow | Implemented | `tests/unit/fleet.test.ts` covers tier defaults and markers, evidence-bound reinforcement, date and pass-horizon decay, legacy grace, cold-archive provenance, oldest-first budget archival, and project-only worker cascade; `tests/integration/maintenance.test.ts` exercises import, sweep, budget readback and project memory through the public tools. Registered-project cascade is implemented; remote secondmate and remote-lead cascade remains dispositioned with [Remote leads](#optional-workflows). |
 
 ## Delivery, review, and maintenance
 
 | Workflow | Status | Acceptance evidence needed |
 | --- | --- | --- |
 | Local-only | Implemented | The native test requires a human decision before landing, verifies the exact branch result, and observes archive and native worktree removal; tests also reject a moved base, dirty tree, and wrong head. |
-| Direct-PR | In progress | Forge stand-ins exercise publication, review follow-up, checks, drafts, head-bound merges, and scheduled check-failure and closed-unmerged alerts; live GitHub write acceptance remains open. |
-| No-mistakes | In progress | AXI stand-ins exercise exact run and head, gate findings, green receipts and custody release; live gate and publication acceptance remain open. |
-| GitHub policy enrichment | In progress | Ready state, exact-head checks and requested changes are read on request and every five minutes; forge webhooks, merge queues and attended check waivers still need an operator path. |
+| Direct-PR | Implemented | `tests/integration/live-delivery.test.ts` publishes and merges a real pull request on the authorized public fixture repository, including an interrupted publication, one recovered PR, green checks, exact-head merge, archive, and remote branch deletion; native and unit tests cover follow-up, drafts, requested changes and alerts. |
+| No-mistakes | Implemented | `tests/integration/live-pipeline.test.ts` drives a real pipeline through `fleet_validate`, a review gate, restart and `fleet_validate_resume`, gate approval, CI-ready publication and `fleet_land`; the AXI unit test covers exact run/head correlation and green receipts. |
+| GitHub policy enrichment | Dispositioned | Ready state, exact-head checks, required checks and requested changes are read on request and every five minutes; `tests/integration/live-policy.test.ts` proves a live required-check refusal. OpenCode supplies no authenticated forge-webhook identity, a merge-queue entry can outlive its authority, and administrator check waivers belong to the existing `fm-pr-merge.sh` path; the fixture also records GitHub's user-repository merge-queue rule boundary. |
 | Additional forge bindings | Dispositioned | GitHub Enterprise, GitLab, Forgejo, Gerrit review-only, and external snapshot review stay with the existing operator path; the pilot accepts only `github.com` and local Git. |
-| Landing and cleanup | In progress | Git fast-forward, scout retirement, approved retirement and upstream base fast-forward are exercised; cleanup after a confirmed external forge merge and interrupted remote delivery need live acceptance. |
-| Review evidence and feedback | In progress | The maintenance run hands a report to a native form and routes the reply to the exact worker; stand-ins ingest pull request reviews and line comments. Annotatable visual artifacts and Lavish capture are not implemented. |
-| Recovery, audit, and upgrade | In progress | The maintenance run drains, changes the plugin files, restarts, removes the plugin, restores it, resumes and lands retained work on the same record schema. An upgrade and rollback between two released revisions, and one with a held validation run, have not run. |
+| Landing and cleanup | Implemented | Git fast-forward, squash, scout retirement, approved retirement and upstream base fast-forward are exercised; the live direct-PR run confirms an externally merged PR, interrupted publication recovery, archive/worktree cleanup, and deletion of the remote worker branch. |
+| Review evidence and feedback | Implemented | The maintenance run hands a report to a native form and routes the reply to the exact worker; stand-ins ingest pull request reviews and line comments; `fleet_review_artifact` writes an approved standalone annotatable HTML artifact whose exported JSON imports and routes through the public tools. Lavish capture remains an authenticated external integration on the existing `/lavish-url` path. |
+| Recovery, audit, and upgrade | Implemented | The maintenance run drains, changes the plugin files, restarts, removes the plugin, restores it, resumes and lands retained work on the same record schema. `tests/integration/upgrade.test.ts` drains and resumes between two released revisions with a held validation run, then rolls back and rereads exact heads, worktrees, runs, gates, pending decisions and supervision schedules. |
 | Migration | Dispositioned | A fresh fleet can run alongside legacy; no active task, approval, validation-run, worktree or ledger import is supported. See [migration and rollback](operator.md#migration-and-rollback). |
 
 ## Optional workflows
@@ -55,15 +55,16 @@ An **implemented** item needs runnable evidence for the stated outcome.
 
 ## Follow-up objective
 
-This release is a partial pilot, not a replacement for legacy Firstmate.
-The full-parity objective stays open until none of these rows is in progress: Away and quiet, Stow, Direct-PR, No-mistakes, GitHub policy enrichment, Landing and cleanup, Review evidence and feedback, and Recovery, audit, and upgrade.
-Each row above states the evidence or behavior it still needs.
+No required row remains in progress: each is implemented and exercised, or explicitly dispositioned with a demonstrated boundary.
+This is not a legacy cutover while the dispositioned rows keep work on existing operator paths.
+The migration boundary below remains authoritative.
 
 ## Release run
 
 Run the plugin on OpenCode 2.4.5 with one neutral liaison and two independently registered Git repositories with different delivery policies.
 Exercise concurrent workers, scout report and promotion, a ship approval gate, exact-session steering, restart continuity, fleet status, landing, cleanup, and a readable record of both outcomes.
 Record dispatch admission, fleet status, steer admission, and event-to-notice latency under concurrent work.
+The full-parity acceptance run additionally exercises live direct-PR interruption, recovery, merge and remote cleanup; a real no-mistakes start, gate, restart resume, publication and merge; away expiry across restart and scheduled checks; Stow tiers, budget, decay and archive; annotatable review artifacts; and guarded upgrade and rollback with a held validation run.
 Keep the raw receipts with the acceptance record.
-Open rows and dispositions that keep work on the existing path mean this pilot is not a full replacement.
+Dispositions that keep work on the existing path mean this fleet is not a legacy replacement.
 The inventory and evidence must support a cutover before an existing Firstmate installation can switch.

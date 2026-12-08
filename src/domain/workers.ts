@@ -17,6 +17,7 @@ export type SpawnInput = {
   branchPrefix?: string;
   contract?: WorkerRecord["contract"];
   evidence?: string;
+  memory?: string;
 };
 type LandingStrategy = LandingPlan["strategy"];
 type Scope = { projectID: string; repoRoot: string };
@@ -82,8 +83,8 @@ export class Workers {
       const now = Date.now();
       const worker: WorkerRecord = {
         schemaVersion: 1, revision: 0, id, parentID, ...this.scope,
-        branch: `${input.branchPrefix ?? "fm/"}${slug}`, slug, baseBranch, baseHead, task: input.task, evidence: input.evidence, model: input.model,
-        contract: input.contract, status: "creating", createdAt: now, updatedAt: now,
+        branch: `${input.branchPrefix ?? "fm/"}${slug}`, slug, baseBranch, baseHead, task: input.task, evidence: input.evidence,
+        memory: input.memory, model: input.model, contract: input.contract, status: "creating", createdAt: now, updatedAt: now,
       };
       if (!await this.store.compareAndSet(id, undefined, worker)) throw new Error("Worker ID already exists.");
       const started = await this.resume(worker, () => this.create(worker));
@@ -419,7 +420,7 @@ export class Workers {
       status: "running", error: undefined, lastObservedHead: workspace.head,
       pendingPrompt: {
         id: messageID(`spawn:${worker.id}`),
-        text: workerInstructions(worker.task, directory, worker.branch, worker.contract, worker.evidence),
+        text: workerInstructions(worker.task, directory, worker.branch, worker.contract, worker.evidence, worker.memory),
         delivery: "queue",
       },
     });
@@ -451,7 +452,7 @@ export class Workers {
     });
     if (!this.matches(worker, child) || child.archived) throw new Error("Recovered session did not retain the recorded identity.");
     const text = `The former session is missing. Inspect existing work in the recorded worktree and preserve it.\n${
-      workerInstructions(worker.task, directory, worker.branch, worker.contract, worker.evidence)}`;
+      workerInstructions(worker.task, directory, worker.branch, worker.contract, worker.evidence, worker.memory)}`;
     const undelivered = worker.pendingPrompt?.delivery === "steer" ? worker.pendingPrompt : undefined;
     worker = await this.save(worker, {
       status: "running", error: undefined,

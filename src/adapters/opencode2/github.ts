@@ -81,6 +81,34 @@ async function pages<A>(
   throw new Error("GitHub review history is incomplete.");
 }
 
+function commandText(error: unknown) {
+  if (typeof error !== "object" || error === null) return String(error);
+  const record = error as Record<string, unknown>;
+  return [error instanceof Error ? error.message : String(error),
+    ...(["stdout", "stderr"] as const).flatMap((key) => typeof record[key] === "string" ? [record[key]] : [])]
+    .join("\n");
+}
+
+const planWithoutRules = /Upgrade to GitHub Pro or make this repository public/;
+
+// A private repository on a plan without branch rules cannot have a merge queue.
+// gh-axi flattens every 403, so ask gh for the raw body only to classify that boundary.
+async function branchRules(root: string, path: string) {
+  const read = () => api(root, Schema.Array(branchRule), `${path}?per_page=100`, "--jq",
+    "map({type} + (if .type == \"required_status_checks\" then {parameters: {required_status_checks: .parameters.required_status_checks}} else {} end))");
+  try {
+    return await read();
+  } catch (error) {
+    if (planWithoutRules.test(commandText(error))) return [];
+    if (/FORBIDDEN|Insufficient permissions/.test(commandText(error))) {
+      const raw = await command(root, "gh", ["api", `${path}?per_page=100`, "--hostname", "github.com"])
+        .then(() => undefined, (readError: unknown) => commandText(readError));
+      if (raw && planWithoutRules.test(raw)) return [];
+    }
+    throw error;
+  }
+}
+
 const reviewFields = "map({id, state, user: .user.login, body})";
 
 export async function readComments(root: string, plan: LandingPlan, expectedOrigin: string) {
@@ -224,8 +252,7 @@ export async function readReview(root: string, plan: LandingPlan, expectedOrigin
       "{total_count, check_runs: [.check_runs[] | {name, head_sha, status, conclusion, app: .app.id}]}"),
     api(root, combinedStatus, `${commit}/status?per_page=100`, "--jq", "{sha, total_count, statuses: [.statuses[] | {context, state}]}"),
     api(root, legacyProtection, `/repos/${repo}/branches/${branch}`, "--jq", "{protected, protection: {required_status_checks: .protection.required_status_checks}}"),
-    api(root, Schema.Array(branchRule), `/repos/${repo}/rules/branches/${branch}?per_page=100`, "--jq",
-      "map({type} + (if .type == \"required_status_checks\" then {parameters: {required_status_checks: .parameters.required_status_checks}} else {} end))"),
+    branchRules(root, `/repos/${repo}/rules/branches/${branch}`),
   ]);
   if (runs.total_count !== runs.check_runs.length || statuses.total_count !== statuses.statuses.length ||
     rules.length >= 100 || statuses.sha !== plan.workerHead || runs.check_runs.some(({ head_sha }) => head_sha !== plan.workerHead)) {
