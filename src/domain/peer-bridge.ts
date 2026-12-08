@@ -298,6 +298,27 @@ function errorCode(value: unknown): value is PeerErrorCode {
   return typeof value === "string" && (PEER_ERROR_CODES as readonly string[]).includes(value);
 }
 
+function cascadeStatus(peers: PeerCascadeRecord["peers"]): PeerStatus {
+  // Transport progress and identity validation are separate facts. A queued
+  // delivery whose response identity cannot be verified is not an aggregate
+  // success, and replay must reach the same conclusion.
+  if (peers.some(({ result, error }) => result === "unknown" || (error !== undefined && result !== "rejected"))) {
+    return "unknown";
+  }
+  if (peers.some(({ result }) => result === "rejected")) return "rejected";
+  return "ok";
+}
+
+function descriptorIdentityError(descriptor: PeerDescriptor): PeerError | undefined {
+  if (!descriptor.identityError || descriptor.identity) return undefined;
+  const code = errorCode(descriptor.identityError) ? descriptor.identityError : "identity_mismatch";
+  return {
+    code,
+    message: `Peer ${descriptor.peer} identity is unavailable.`,
+    ...(["home_unavailable", "server_unreachable", "timeout"].includes(code) ? { retryable: true } : {}),
+  };
+}
+
 export class PeerBridge {
   private readonly liaisonID: string;
   private readonly transport: PeerTransport;
@@ -588,7 +609,11 @@ export class PeerBridge {
         peer: descriptor.peer,
         identity,
         descriptor: { ...policy },
-        identityError: undefined,
+        // An identity-less local descriptor is evidence of an unavailable
+        // peer, never a usable authorization. Persist the explicit error on
+        // the identity record so descriptor() cannot later treat the policy
+        // portion as valid merely because allowed_ops is present.
+        identityError: descriptorIdentityError(descriptor),
         updatedAt: this.now(),
       });
     });
@@ -598,8 +623,30 @@ export class PeerBridge {
   private async descriptor(peer: string, probe = false): Promise<PeerDescriptor> {
     const existing = await this.store.get<PeerIdentityRecord>(`peer/identities/${peer}`);
     if (existing) {
-      if (existing.identityError) throw new PeerBridgeError(existing.identityError.code, existing.identityError.message ?? "Peer identity changed.", { peer });
-      return { ...existing.descriptor, ...(existing.identity ? { identity: existing.identity } : {}) };
+      if (existing.identityError) {
+        const unavailable = ["home_unavailable", "server_unreachable", "timeout"].includes(existing.identityError.code);
+        throw new PeerBridgeError(existing.identityError.code, existing.identityError.message ?? "Peer identity changed.", {
+          peer, status: unavailable ? "unknown" : "rejected", retryable: existing.identityError.retryable === true,
+        });
+      }
+      const stored: PeerDescriptor = {
+        ...existing.descriptor,
+        ...(existing.identity ? { identity: existing.identity } : {}),
+      };
+      // Records written before the identity-error quarantine may carry an
+      // identity-less local descriptor with only its policy. Never let that
+      // shape authorize an operation.
+      if (stored.route !== "remote_deferred" && !stored.identity) {
+        const failure = descriptorIdentityError(stored);
+        throw new PeerBridgeError(failure?.code ?? "identity_mismatch",
+          failure?.message ?? `Peer ${peer} has no verified identity.`, {
+            peer,
+            status: failure && ["home_unavailable", "server_unreachable", "timeout"].includes(failure.code)
+              ? "unknown" : "rejected",
+            retryable: failure?.retryable === true,
+          });
+      }
+      return stored;
     }
     const result = await this.describe({ peer, probe });
     const found = result.peers.find((entry) => entry.peer === peer);
@@ -1592,8 +1639,7 @@ export class PeerBridge {
           error: { code: "idempotency_conflict", message: "Cascade ID was already used with a different payload." },
         };
       }
-      const status: PeerStatus = prior.peers.some(({ result }) => result === "unknown") ? "unknown" :
-        prior.peers.some(({ result }) => result === "rejected") ? "rejected" : "ok";
+      const status = cascadeStatus(prior.peers);
       return { status, cascade_id: prior.id, project: prior.project, peers: prior.peers, replay: true };
     }
     let targets: string[];
@@ -1707,12 +1753,10 @@ export class PeerBridge {
       if (!(error instanceof PeerBridgeError)) throw error;
       const concurrent = await this.store.get<PeerCascadeRecord>(key);
       if (!concurrent) throw error;
-      const status: PeerStatus = concurrent.peers.some(({ result }) => result === "unknown") ? "unknown" :
-        concurrent.peers.some(({ result }) => result === "rejected") ? "rejected" : "ok";
+      const status = cascadeStatus(concurrent.peers);
       return { status, cascade_id: concurrent.id, project: concurrent.project, peers: concurrent.peers, replay: true };
     }
-    const status: PeerStatus = saved.peers.some(({ result }) => result === "unknown") ? "unknown" :
-      saved.peers.some(({ result }) => result === "rejected") ? "rejected" : "ok";
+    const status = cascadeStatus(saved.peers);
     return { status, cascade_id: saved.id, project: saved.project, peers: saved.peers, replay: false };
   }
 

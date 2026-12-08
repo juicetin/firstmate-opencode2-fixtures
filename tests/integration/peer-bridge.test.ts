@@ -657,3 +657,48 @@ test("P15.12 measures local reconcile/replay latency and cadence bounds", timeou
     await lab.dispose();
   }
 });
+
+test("P15.13 descriptor allowed_ops drives peer.admit before any admission record", timeout, async () => {
+  const lab = await peerBridgeLab();
+  try {
+    const store = lab.memoryRecords();
+    const bridge = lab.bridge(store);
+    const config = await lab.readConfig();
+    const policyOps = [...config.peers["oc2-native"].allowed_ops as string[]];
+    assert.ok(policyOps.includes("peer.admit"), "the fixture policy starts with peer.admit");
+    const withoutAdmit = policyOps.filter((op) => op !== "peer.admit");
+
+    await lab.writeConfig((current) => { current.peers["oc2-native"].allowed_ops = withoutAdmit; });
+    const refusedDescriptor = await bridge.describe({ peer: "oc2-native" });
+    assert.equal(refusedDescriptor.status, "ok", JSON.stringify(refusedDescriptor));
+    assert.deepEqual(refusedDescriptor.peers[0]?.allowed_ops, withoutAdmit,
+      "the descriptor carries the policy-derived grant rather than a hard-coded client default");
+    assert.ok(refusedDescriptor.peers[0]?.identity);
+
+    const adapterBefore = await fixtureState(lab);
+    const clientBefore = store.export("peer/");
+    await assert.rejects(
+      bridge.route({ peer: "oc2-native", project: "firstmate-opencode2", text: "denied by policy", key: "policy-gate" }),
+      (error: unknown) => (error as { code?: string }).code === "op_forbidden",
+    );
+    assert.deepEqual(store.export("peer/"), clientBefore, "no client request/admission record is created");
+    assert.deepEqual(await fixtureState(lab), adapterBefore, "no adapter request, ledger entry or inbox delivery is created");
+
+    await lab.writeConfig((current) => { current.peers["oc2-native"].allowed_ops = policyOps; });
+    const allowedDescriptor = await bridge.describe({ peer: "oc2-native" });
+    assert.deepEqual(allowedDescriptor.peers[0]?.allowed_ops, policyOps);
+    const routed = await bridge.route({
+      peer: "oc2-native", project: "firstmate-opencode2", text: "allowed by policy", key: "policy-gate",
+    });
+    assert.equal(routed.status, "ok", JSON.stringify(routed));
+    assert.equal(routed.delivery?.state, "admitted");
+    assert.equal(Object.keys(store.export("peer/requests/")).length, 1);
+
+    await writeEvidence("P15.13/descriptor-without-admit.json", refusedDescriptor);
+    await writeEvidence("P15.13/adapter-state-after-refusal.json", adapterBefore);
+    await writeEvidence("P15.13/descriptor-with-admit.json", allowedDescriptor);
+    await writeEvidence("P15.13/admission.json", routed);
+  } finally {
+    await lab.dispose();
+  }
+});

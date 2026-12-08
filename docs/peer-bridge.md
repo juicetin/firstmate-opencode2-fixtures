@@ -134,7 +134,10 @@ eligible for the next reconcile request.
   operation per eligible peer, in parallel under one 90-second wall-clock
   bound. Operator memory is never included. Per-home `agent`, `direct`,
   `deferred`, `unavailable`, budget, unknown, and duplicate results are kept
-  separate; budgets are never summed.
+  separate; budgets are never summed. A successful transport result is not
+  success when the response identity cannot be verified: the peer records
+  `identity_mismatch`, and the aggregate status becomes `unknown` rather than
+  hiding the failure behind `ok`.
 - **Documents:** the client also checks the `data/*.md` grammar and the
   response hash/size. The adapter must enforce physical path/symlink
   confinement. Bare prose paths are not offers.
@@ -146,6 +149,44 @@ codes are preserved. Unknown contracts, peers, projects, identities, and
 paths fail closed. There is no generic command, arbitrary file,
 transcript/context/message, lifecycle, registry, profile, SSH, or peer-write
 operation.
+
+## Descriptor and cascade regression boundary (B08-B10)
+
+The T13 run 2 blockers are pinned by regressions; none of them relaxes the
+strict parser:
+
+- A local descriptor without `identity` is rejected with `identity_mismatch`
+  and is not persisted as a usable identity record. A descriptor that carries
+  `identity_error` remains visible as an unavailable peer, but its identity
+  record carries that error and cannot authorize `peer.admit` or any other
+  operation.
+- `allowed_ops` is the only operation grant. A missing or empty list means no
+  `peer.admit`; the route fails with `op_forbidden` before a request or
+  admission record is written. The joint test changes the main adapter policy
+  and re-describes, so the positive case proves the grant came from policy.
+- A `peer.memory.cascade` response with missing or wrong identity records
+  `identity_mismatch` on that peer even when the transport result is `queued`
+  and the adapter's top-level status is `ok`. Aggregate and replayed cascade
+  status are derived from peer errors as well as result values, so `ok` cannot
+  hide the identity failure. Exact identity returns the normal result.
+
+`tests/integration/peer-bridge-production-contract.test.ts` is the joint gate.
+It resolves `FIRSTMATE_PEER_BRIDGE_ADAPTER`, defaulting to
+`/data/repos/firstmate/bin/fm-peer-bridge.sh`, records the adapter SHA-256 and
+raw exchanges, and uses only an isolated fixture home, registry, key, and
+recording fake OpenCode server. It never seeds descriptors. When the main
+fix is absent it skips with the missing B08/B09/B10 fields named; after that
+fix it exercises the real `fleet_peer_list` path, policy-driven admission,
+and cascade identity. The test-only fixture adapter remains supporting
+coverage, not a production pass.
+
+### Release impact
+
+The `v0.3.0` tag remains the current published release candidate, but this
+branch adds OC2 behavior required by the B08-B10 boundary. The tagged v0.3.0
+artifact must not be represented as passing that boundary on its own; a
+coordinated successor candidate is required before a fresh real-client P15
+run can be accepted. No release is cut here.
 
 ## Deferred live integration
 

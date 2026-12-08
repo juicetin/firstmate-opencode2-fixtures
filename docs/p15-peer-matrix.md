@@ -13,7 +13,16 @@ FIRSTMATE_PEER_EVIDENCE_DIR=/path/to/evidence \
   node --test tests/integration/peer-bridge.test.ts tests/integration/peer-tools.test.ts
 ```
 
-The operator run for this branch saved raw requests/responses, fake-server
+Run the B08-B10 unit and joint production-adapter regressions with:
+
+```sh
+node --test tests/unit/peer-bridge.test.ts
+FIRSTMATE_PEER_EVIDENCE_DIR=/path/to/evidence \
+  node --test tests/integration/peer-bridge-production-contract.test.ts
+```
+
+Set `FIRSTMATE_PEER_BRIDGE_ADAPTER` when the main worker publishes a
+non-default adapter path. The operator run for this branch saved raw requests/responses, fake-server
 logs, record exports, restart timestamps, test output, and `SHA256SUMS` under
 `/home/justin/.treehouse/firstmate-b8697d/8/firstmate/data/oc2-peer-bridge-client/`.
 
@@ -31,6 +40,8 @@ logs, record exports, restart timestamps, test output, and `SHA256SUMS` under
 | P15.10 | A missed reply causes one recovery inbox record and at most one keyed escalation; a late correlated reply resolves it; no repeated injection or transcript call occurs. | `P15.10`; first reconcile, escalation, late reply, inbox evidence. | Real pending-reply grace/one-recovery/one-escalation ladder, busy/idle metadata timing, and live late-reply resolution. |
 | P15.11 | OC2 consumes only `owner=oc2`; `legacy -> oc2 -> legacy -> oc2` replays each line once, preserves uncorrelated lines, and does not re-alert history. | `P15.11`; owner history, legacy/transfer/retransfer JSON and records. | Real owner flag transaction, legacy watcher exclusion, post-transfer legacy-send guard, crash between owner flag and watcher skip, and exactly-one-attention proof. |
 | P15.12 | Local reconcile/replay latency is measured; the scheduled automation is exactly five minutes; restart replay of an acked cursor emits no duplicate. | `P15.12`; cadence/reconcile/replay evidence; unit `fleet supervision and startup recovery invoke...`; `P15-tools/supervisor.json`. | Real wall-clock reply visibility within one automation interval, missed-reply grace plus one interval, and a genuinely down OC2 service. |
+| P15.13 | The fixture policy's `allowed_ops` drives `peer.admit`: removing the grant yields `op_forbidden` with no client request, adapter request, ledger entry, or inbox delivery; restoring it and re-describing admits normally. | `P15.13` in `tests/integration/peer-bridge.test.ts`; descriptor without/with grant, adapter state and admission evidence. | The production policy's operation grant on the real adapter, proven by the B08-B10 joint test rather than a hard-coded client expectation. |
+| B08-B10 joint | An identity-less local descriptor is rejected and unpersisted; `identity_error` stays unusable; missing/empty `allowed_ops` cannot authorize; cascade identity errors survive aggregate `ok` and replay. | Unit regressions in `tests/unit/peer-bridge.test.ts`; `tests/integration/peer-bridge-production-contract.test.ts` records adapter path/SHA-256 and raw exchanges under `B08-B10-joint/`. | Run once the main adapter returns per-peer identity, policy-derived `allowed_ops`, and cascade identity. Until then the joint test skips with the missing B08/B09/B10 fields; no descriptor seed is allowed. |
 
 ## Gate conclusion
 
@@ -39,3 +50,9 @@ identity, document, and project-memory behavior owned by T07. It does not
 demonstrate the main adapter, live owner transfer, live legacy-watcher
 exclusion, or a real 4096/4097/4098 canary. Those remain mandatory joint
 rehearsal work, and the bridge must stay disabled/legacy-owned until they pass.
+
+The B08-B10 regression boundary is now explicit on the OC2 side. The current
+`v0.3.0` tag is not sufficient evidence for that boundary because this branch
+adds the identity-error quarantine and cascade aggregate-status hardening.
+A coordinated successor candidate is required; no release, live-home switch,
+or secondmate migration is performed by this work.

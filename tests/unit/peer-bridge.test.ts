@@ -477,3 +477,262 @@ test("a newer reply that omits resolved_via does not erase a previously recorded
   assert.equal(persisted.reply?.corr, "2222222222222222", "the newer correlation token should still take effect");
   assert.equal(persisted.reply?.resolved_via, "status", "a reply that omits resolved_via must not erase the previously recorded value");
 });
+
+const b08Identity = {
+  home: "/tmp/peer-a", home_key: "local:/tmp/peer-a", parent: "local:/tmp/main",
+  server: { profile: "desktop", url: "http://127.0.0.1:4096", session: "ses_peera" },
+};
+
+function descriptorTransport(
+  descriptor: () => Record<string, unknown>,
+  onRequest?: (request: { op: string }) => void,
+) {
+  return {
+    async call(request: { op: string; request_id: string }) {
+      onRequest?.(request);
+      if (request.op === "peer.describe") {
+        return {
+          ok: true as const,
+          response: {
+            schema: PEER_SCHEMA, request_id: request.request_id, op: request.op, status: "ok",
+            peers: [descriptor()],
+          },
+          raw: "", durationMs: 0,
+        };
+      }
+      return {
+        ok: true as const,
+        response: {
+          schema: PEER_SCHEMA, request_id: request.request_id, op: request.op, status: "ok",
+          peer: "peer-a", identity: b08Identity,
+          delivery: { state: "admitted", corr: "0123456789abcdef", worker_ack: "pending" },
+          reply: { state: "pending", corr: "0123456789abcdef" },
+        },
+        raw: "", durationMs: 0,
+      };
+    },
+  };
+}
+
+test("B08 an identity-less local descriptor is rejected and cannot be persisted or authorized", async () => {
+  const { records, data } = raceSafeRecords();
+  let calls = 0;
+  const bridge = new PeerBridge({
+    liaisonID: "ses_liaison",
+    transport: descriptorTransport(() => ({
+      peer: "peer-a", projects: ["app"], owner: "oc2", enabled: true,
+      allow_projectless: false, allowed_ops: ["peer.describe", "peer.admit"],
+    }), () => { calls += 1; }),
+    records, serial: new Serial(), key: Buffer.alloc(32, 8), keyID: "k1",
+  });
+
+  const described = await bridge.describe();
+  assert.equal(described.status, "unknown");
+  assert.equal(described.error?.code, "identity_mismatch");
+  assert.deepEqual(described.peers, [], "the strict parser returns no usable descriptor");
+  assert.equal(data.has("peer/identities/peer-a"), false, "an identity-less local descriptor is not persisted");
+
+  const describeCalls = calls;
+  await assert.rejects(
+    bridge.route({ peer: "peer-a", project: "app", text: "must not route", key: "b08-missing" }),
+    (error: unknown) => (error as { code?: string }).code === "identity_mismatch",
+  );
+  assert.equal(calls, describeCalls + 1, "the route performs only the failing describe, never peer.admit");
+  assert.equal((await records.list("peer/requests/")).length, 0, "no admission record is created");
+});
+
+test("B08 identity_error is surfaced explicitly and never becomes a usable peer", async () => {
+  const { records, data } = raceSafeRecords();
+  const bridge = new PeerBridge({
+    liaisonID: "ses_liaison",
+    transport: descriptorTransport(() => ({
+      peer: "peer-a", projects: ["app"], owner: "oc2", enabled: true,
+      allow_projectless: false, allowed_ops: ["peer.describe", "peer.admit"],
+      identity_error: "home_unavailable",
+    })),
+    records, serial: new Serial(), key: Buffer.alloc(32, 9), keyID: "k1",
+  });
+
+  const described = await bridge.describe();
+  assert.equal(described.status, "unknown");
+  assert.equal(described.error?.code, "home_unavailable");
+  assert.equal(described.peers.length, 1, "the unavailable peer remains visible as an error entry");
+  assert.equal(described.peers[0]?.identity, undefined);
+  assert.equal(described.peers[0]?.identityError, "home_unavailable");
+
+  const stored = data.get("peer/identities/peer-a") as {
+    identity?: unknown; identityError?: { code: string; retryable?: boolean };
+  };
+  assert.equal(stored.identity, undefined);
+  assert.deepEqual(stored.identityError, {
+    code: "home_unavailable", message: "Peer peer-a identity is unavailable.", retryable: true,
+  });
+  await assert.rejects(
+    bridge.route({ peer: "peer-a", project: "app", text: "must not route", key: "b08-error" }),
+    (error: unknown) => (error as { code?: string }).code === "home_unavailable",
+  );
+  assert.equal((await records.list("peer/requests/")).length, 0, "the unavailable descriptor cannot authorize admission");
+});
+
+test("B09 missing or empty allowed_ops refuses peer.admit before any request record", async () => {
+  for (const [label, grant] of [["missing", undefined], ["empty", []]] as const) {
+    const { records } = raceSafeRecords();
+    let calls = 0;
+    const bridge = new PeerBridge({
+      liaisonID: "ses_liaison",
+      transport: descriptorTransport(() => ({
+        peer: "peer-a", projects: ["app"], owner: "oc2", enabled: true,
+        allow_projectless: false, identity: b08Identity,
+        ...(grant === undefined ? {} : { allowed_ops: grant }),
+      }), () => { calls += 1; }),
+      records, serial: new Serial(), key: Buffer.alloc(32, 10), keyID: "k1",
+    });
+
+    const described = await bridge.describe();
+    assert.equal(described.status, "ok", label);
+    assert.deepEqual(described.peers[0]?.allowed_ops, [], label);
+    const afterDescribe = calls;
+    await assert.rejects(
+      bridge.route({ peer: "peer-a", project: "app", text: "must not route", key: `b09-${label}` }),
+      (error: unknown) => (error as { code?: string }).code === "op_forbidden",
+      label,
+    );
+    assert.equal(calls, afterDescribe, `${label}: no transport call may carry peer.admit`);
+    assert.equal((await records.list("peer/requests/")).length, 0, `${label}: no admission record may exist`);
+  }
+});
+
+test("B09 the policy-derived allowed_ops grant is what enables peer.admit", async () => {
+  const { records, data } = raceSafeRecords();
+  let allowed = ["peer.describe"];
+  let admissionCalls = 0;
+  const bridge = new PeerBridge({
+    liaisonID: "ses_liaison",
+    transport: descriptorTransport(() => ({
+      peer: "peer-a", projects: ["app"], owner: "oc2", enabled: true,
+      allow_projectless: false, identity: b08Identity, allowed_ops: [...allowed],
+    }), (request) => { if (request.op === "peer.admit") admissionCalls += 1; }),
+    records, serial: new Serial(), key: Buffer.alloc(32, 11), keyID: "k1",
+  });
+
+  const before = await bridge.describe({ peer: "peer-a" });
+  assert.deepEqual(before.peers[0]?.allowed_ops, ["peer.describe"]);
+  await assert.rejects(
+    bridge.route({ peer: "peer-a", project: "app", text: "first attempt", key: "b09-policy" }),
+    (error: unknown) => (error as { code?: string }).code === "op_forbidden",
+  );
+  assert.equal(admissionCalls, 0);
+  assert.equal((await records.list("peer/requests/")).length, 0);
+
+  // This is the adapter's policy-derived grant, not a client-side assumption.
+  allowed = ["peer.describe", "peer.admit"];
+  const refreshed = await bridge.describe({ peer: "peer-a" });
+  assert.deepEqual(refreshed.peers[0]?.allowed_ops, ["peer.describe", "peer.admit"]);
+  const routed = await bridge.route({ peer: "peer-a", project: "app", text: "first attempt", key: "b09-policy" });
+  assert.equal(routed.status, "ok", JSON.stringify(routed));
+  assert.equal(routed.delivery?.state, "admitted");
+  assert.equal(admissionCalls, 1);
+  assert.equal((await records.list("peer/requests/")).length, 1);
+  assert.ok(data.has("peer/identities/peer-a"));
+});
+
+test("B10 cascade identity errors survive aggregate ok and replay, exact identity succeeds", async () => {
+  const identity = b08Identity;
+  const wrongIdentity = {
+    ...identity,
+    home: "/tmp/peer-b",
+    home_key: "local:/tmp/peer-b",
+  };
+  const scenarios = [
+    { name: "missing", responseIdentity: undefined, peerError: undefined },
+    { name: "wrong", responseIdentity: wrongIdentity, peerError: undefined },
+    {
+      name: "peer-level error",
+      responseIdentity: identity,
+      peerError: { code: "identity_mismatch", message: "Peer peer-a returned an invalid identity." },
+    },
+  ] as const;
+
+  for (const scenario of scenarios) {
+    const { records } = raceSafeRecords();
+    const key = Buffer.alloc(32, 12);
+    const bridge = new PeerBridge({
+      liaisonID: "ses_liaison",
+      transport: {
+        async call(request: { request_id: string }) {
+          return {
+            ok: true as const,
+            response: {
+              schema: PEER_SCHEMA, request_id: request.request_id, op: "peer.memory.cascade", status: "ok",
+              peer: "peer-a",
+              ...(scenario.responseIdentity ? { identity: scenario.responseIdentity } : {}),
+              peers: [{
+                peer: "peer-a", transport: "agent", result: "queued", corr: "0123456789abcdef",
+                budget_before: 7, budget_after: null,
+                ...(scenario.peerError ? { error: scenario.peerError } : {}),
+              }],
+            },
+            raw: "", durationMs: 0,
+          };
+        },
+      },
+      records, serial: new Serial(), key, keyID: peerKeyID(key),
+    });
+    // Seed the same record shape the real describe path writes.
+    await records.set("peer/identities/peer-a", {
+      schemaVersion: 1, revision: 0, peer: "peer-a", identity,
+      descriptor: {
+        peer: "peer-a", projects: ["app"], owner: "oc2", enabled: true,
+        allow_projectless: false, allowed_ops: ["peer.memory.cascade"],
+      },
+      updatedAt: 0,
+    });
+    const input = {
+      cascadeID: `csc_b10_${scenario.name.replaceAll(" ", "_")}`, project: "app",
+      entries: [{ key: "note", text: "B10 identity regression." }], peers: ["peer-a"],
+    };
+    const cascade = await bridge.cascade(input);
+    assert.notEqual(cascade.status, "ok", `${scenario.name}: aggregate ok must not hide the peer identity error`);
+    assert.equal(cascade.peers[0]?.result, "queued", `${scenario.name}: transport progress remains visible`);
+    assert.equal(cascade.peers[0]?.error?.code, "identity_mismatch", scenario.name);
+
+    const replay = await bridge.cascade(input);
+    assert.equal(replay.replay, true);
+    assert.notEqual(replay.status, "ok", `${scenario.name}: replay must retain the failure`);
+    assert.equal(replay.peers[0]?.error?.code, "identity_mismatch", scenario.name);
+  }
+
+  const key = Buffer.alloc(32, 13);
+  const { records } = raceSafeRecords();
+  await records.set("peer/identities/peer-a", {
+    schemaVersion: 1, revision: 0, peer: "peer-a", identity,
+    descriptor: {
+      peer: "peer-a", projects: ["app"], owner: "oc2", enabled: true,
+      allow_projectless: false, allowed_ops: ["peer.memory.cascade"],
+    },
+    updatedAt: 0,
+  });
+  const bridge = new PeerBridge({
+    liaisonID: "ses_liaison",
+    transport: {
+      async call(request: { request_id: string }) {
+        return {
+          ok: true as const,
+          response: {
+            schema: PEER_SCHEMA, request_id: request.request_id, op: "peer.memory.cascade", status: "ok",
+            peer: "peer-a", identity,
+            peers: [{ peer: "peer-a", transport: "agent", result: "queued", corr: "0123456789abcdef" }],
+          },
+          raw: "", durationMs: 0,
+        };
+      },
+    },
+    records, serial: new Serial(), key, keyID: peerKeyID(key),
+  });
+  const exact = await bridge.cascade({
+    cascadeID: "csc_b10_exact", project: "app", entries: [{ key: "note", text: "Exact identity." }], peers: ["peer-a"],
+  });
+  assert.equal(exact.status, "ok", JSON.stringify(exact));
+  assert.equal(exact.peers[0]?.error, undefined);
+  assert.equal(exact.peers[0]?.result, "queued");
+});
