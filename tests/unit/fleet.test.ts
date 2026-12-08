@@ -275,6 +275,7 @@ test("a scout keeps its whole report and is retired only after its wake is deliv
   assert.equal(lab.rows.get(id)!.completion!.wake, "pending");
   assert.equal(lab.rows.get(id)!.status, "complete");
   lab.state.offline = false;
+  await lab.fleet.captainComplete(parentID, id, { none: true });
   await lab.fleet.supervise();
   assert.equal(lab.rows.get(id)!.completion!.wake, "sent");
   assert.equal(lab.rows.get(id)!.status, "cleaned");
@@ -395,6 +396,7 @@ test("feedback reaches the exact worker only after approval of its exact text, o
   const { id } = await publishedShip(lab);
   const turnID = lab.rows.get(id)!.completion!.turnID;
   lab.rows.get(id)!.completion!.report = "Implemented the change.";
+  await lab.fleet.captainComplete(parentID, id, { none: true });
   const handoff = await lab.fleet.handoff(parentID, id);
   assert.equal((handoff.operation as { turnID: string }).turnID, turnID);
   assert.equal((await lab.answer(handoff, { feedback: "Rename the flag." })).state, "applied");
@@ -655,6 +657,7 @@ test("an annotatable review artifact exports feedback that routes to the exact w
   const lab = harness();
   const id = await lab.start();
   await lab.settle(id, { report: "SUMMARY first line.\nSecond line." });
+  await lab.fleet.captainComplete(parentID, id, { none: true });
   const request = await lab.fleet.reviewArtifact(parentID, id, "/artifacts");
   const artifact = (request.operation as { artifact: string }).artifact;
   assert.equal((await lab.approve(request)).state, "applied");
@@ -833,4 +836,350 @@ test("a merge-queue hand-off refuses a queue-rule read with other blockers or a 
   lab.state.review = { ...lab.state.review, blockers: [] };
   await assert.rejects(lab.fleet.mergeHandoff(parentID, id, { kind: "merge-queue", head, prURL: url }),
     /does not report a merge_queue rule/);
+});
+
+test("a captain hold is durable, blocks dispatch, and appears in status and Bearings", async () => {
+  const lab = harness();
+  const origin = await lab.intake({ slug: "origin" });
+  const task = await lab.intake({ slug: "captain-gate" });
+  const held = await lab.fleet.captainHold(parentID, task.id, {
+    reason: "Should the gate start open? A: closed. B: open.", origin: origin.id,
+  }) as { active: boolean; heldAt: number; lifecycle: number; reason: string };
+  assert.equal(held.active, true);
+  assert.ok(held.heldAt > 0);
+  assert.equal(held.lifecycle, 1);
+  const reheld = await lab.fleet.captainHold(parentID, task.id, {
+    reason: "Should the gate start open? A: closed. B: open. C: deferred.", origin: origin.id,
+  }) as { heldAt: number; lifecycle: number; reason: string };
+  assert.equal(reheld.heldAt, held.heldAt, "an idempotent active hold preserves its timestamp");
+  assert.equal(reheld.lifecycle, 1);
+  assert.match(reheld.reason, /C: deferred/);
+  await assert.rejects(lab.fleet.dispatch(parentID, task.id), /captain-held/);
+  const status = await lab.fleet.status(parentID) as any;
+  const call = status.captain.calls.find(({ id }: { id: string }) => id === task.id);
+  assert.ok(call, "the held task appears in the captain-call inventory");
+  assert.equal(call.actionable, true);
+  assert.equal(call.bucket, "live");
+  assert.equal(call.origin, origin.id);
+  assert.equal(status.tasks.find(({ id }: { id: string }) => id === task.id).status, "captain-held");
+  const detail = await lab.fleet.status(parentID, task.id) as any;
+  assert.equal(detail.captain.reason, reheld.reason);
+  assert.equal(detail.captain.resolutions.length, 0);
+  const ahoy = await lab.fleet.history(parentID) as any;
+  assert.ok(ahoy.captain.calls.some(({ id }: { id: string }) => id === task.id), "Ahoy carries the Bearings captain surface");
+});
+
+test("an exact captain answer closes the call, replays idempotently, and release resumes the work", async () => {
+  const lab = harness();
+  const origin = await lab.intake({ slug: "origin" });
+  const question = await lab.intake({ slug: "question" });
+  await lab.fleet.captainHold(parentID, question.id, { reason: "Pick one.", origin: origin.id });
+  const words = "A: Off until checks pass.";
+  const answered = await lab.fleet.captainAnswer(parentID, question.id, words, { source: "captain chat" }) as any;
+  assert.equal(answered.active, false);
+  assert.equal(answered.resolutions.length, 1);
+  assert.equal(answered.resolutions[0].mode, "answered");
+  assert.equal(answered.resolutions[0].text, words);
+  assert.equal(answered.resolutions[0].source, "captain chat");
+  const replay = await lab.fleet.captainAnswer(parentID, question.id, words, { source: "captain chat" }) as any;
+  assert.equal(replay.resolutions.length, 1, "an exact replay is idempotent");
+  await assert.rejects(lab.fleet.captainAnswer(parentID, question.id, "B: on now."), /already resolved/);
+  await assert.rejects(lab.fleet.captainAnswer(parentID, question.id, "reconcile"), /reserved/);
+  await assert.rejects(lab.fleet.captainAnswer(parentID, question.id, "   "), /cannot be empty/);
+  const status = await lab.fleet.status(parentID) as any;
+  assert.equal(status.captain.calls.length, 0);
+  assert.equal(status.captain.outcomes[0].mode, "answered");
+  assert.equal(status.captain.outcomes[0].answer, words);
+  assert.equal((await lab.fleet.status(parentID, question.id) as any).status, "done");
+  await assert.rejects(lab.fleet.dispatch(parentID, question.id), /closed by its captain-call/);
+
+  const work = await lab.intake({ slug: "work" });
+  await lab.fleet.captainHold(parentID, work.id, { reason: "Approve the merge?", origin: origin.id });
+  const released = await lab.fleet.captainRelease(parentID, work.id, "Yes, merge after review.", "captain chat") as any;
+  assert.equal(released.active, false);
+  assert.equal(released.resolutions[0].mode, "released");
+  assert.equal(released.resolutions[0].text, "Yes, merge after review.");
+  assert.notEqual((await lab.fleet.status(parentID, work.id) as any).status, "done", "release is not completion");
+  const dispatched = await lab.fleet.dispatch(parentID, work.id) as { status: string };
+  assert.equal(dispatched.status, "running", "release frees the work item to proceed");
+
+  const gated = await lab.intake({ slug: "gated" });
+  await lab.fleet.captainHold(parentID, gated.id, { reason: "Release while away?", origin: origin.id });
+  await lab.approve(await lab.fleet.changePosture(parentID, "away"));
+  await assert.rejects(lab.fleet.captainRelease(parentID, gated.id, "Go ahead."), /Away posture/);
+  const stillHeld = await lab.fleet.status(parentID, gated.id) as any;
+  assert.equal(stillHeld.captain.active, true, "away cannot free a captain-held work item");
+});
+
+test("reconcile requires a captain request and keeps evidence distinct from captain words", async () => {
+  const lab = harness();
+  const origin = await lab.intake({ slug: "origin" });
+  const task = await lab.intake({ slug: "moot" });
+  await lab.fleet.captainHold(parentID, task.id, { reason: "Should we ship the old flow?", origin: origin.id });
+  await assert.rejects(lab.fleet.captainReconcile(parentID, task.id, "close", "The flow was removed."), /pending request/);
+  const first = await lab.fleet.captainReconcileRequest(parentID, task.id, { source: "board", note: "Reconcile" });
+  const replay = await lab.fleet.captainReconcileRequest(parentID, task.id, { source: "board" });
+  assert.equal(replay.at, first.at, "a repeated request keeps one original timestamp");
+  assert.equal((await lab.fleet.captainReconcileList(parentID)).length, 1);
+  const noted = await lab.fleet.captainReconcile(parentID, task.id, "note", "The premise still needs review.", "board") as any;
+  assert.equal(noted.held, true);
+  assert.equal(noted.captain.active, true);
+  assert.equal(noted.captain.notes.length, 1);
+  assert.equal(noted.captain.resolutions.length, 0, "a note is not a resolution");
+  assert.equal(noted.captain.reconcile, undefined, "the note retires the request");
+  await lab.fleet.captainReconcileRequest(parentID, task.id, { source: "board" });
+  const closed = await lab.fleet.captainReconcile(parentID, task.id, "close", "The old flow was deleted in commit abc.", "board") as any;
+  assert.equal(closed.held, false);
+  assert.equal(closed.resolution.mode, "reconciled");
+  assert.equal(closed.resolution.evidence, "The old flow was deleted in commit abc.");
+  assert.equal(closed.resolution.text, undefined, "evidence is never stored as the captain's words");
+  const status = await lab.fleet.status(parentID) as any;
+  assert.equal(status.captain.calls.length, 0);
+  assert.equal(status.captain.outcomes[0].mode, "reconciled");
+  assert.equal(status.captain.outcomes[0].answer, undefined);
+  assert.equal(status.captain.outcomes[0].evidence, "The old flow was deleted in commit abc.");
+
+  const answered = await lab.intake({ slug: "answered" });
+  await lab.fleet.captainHold(parentID, answered.id, { reason: "Still a question?", origin: origin.id });
+  await lab.fleet.captainReconcileRequest(parentID, answered.id, { source: "board" });
+  await lab.fleet.captainAnswer(parentID, answered.id, "No, keep the current flow.");
+  assert.equal((await lab.fleet.status(parentID, answered.id) as any).captain.reconcile, undefined,
+    "a normal answer retires the pending request");
+});
+
+test("completion attestation requires a complete inventory and rejects an unattested report", async () => {
+  const lab = harness();
+  const origin = await lab.intake({ slug: "origin" });
+  const first = await lab.intake({ slug: "first" });
+  const second = await lab.intake({ slug: "second" });
+  await lab.fleet.captainHold(parentID, first.id, { reason: "First call?", origin: origin.id });
+  await assert.rejects(lab.fleet.captainComplete(parentID, origin.id, { none: true }), /held task\(s\) remain/);
+  await assert.rejects(lab.fleet.captainComplete(parentID, origin.id, {}), /explicit empty inventory/);
+  await assert.rejects(
+    lab.fleet.captainComplete(parentID, origin.id, { none: true, taskIDs: [first.id] }), /not both/);
+  await assert.rejects(
+    lab.fleet.captainComplete(parentID, origin.id, { taskIDs: [origin.id] }), /cannot be its own/);
+  const unheld = await lab.intake({ slug: "unheld" });
+  await assert.rejects(
+    lab.fleet.captainComplete(parentID, origin.id, { taskIDs: [unheld.id] }), /no captain-call record/);
+  await lab.fleet.captainHold(parentID, second.id, { reason: "Second call?", origin: origin.id });
+  await assert.rejects(
+    lab.fleet.captainComplete(parentID, origin.id, { taskIDs: [first.id] }), /inventory is incomplete/);
+  const attested = await lab.fleet.captainComplete(parentID, origin.id, { taskIDs: [first.id, second.id] });
+  assert.equal(attested.empty, false);
+  assert.deepEqual(attested.entries.map(({ id }) => id).sort(), [first.id, second.id].sort());
+  assert.equal((await lab.fleet.captainVerify(parentID, origin.id)).ok, true);
+  const status = await lab.fleet.status(parentID) as any;
+  const transferred = status.captain.calls.find(({ id }: { id: string }) => id === first.id);
+  assert.equal(transferred.closedBy, "captain-held", "a non-empty attestation transfers the keyed status decision");
+  const detail = await lab.fleet.status(parentID, origin.id) as any;
+  assert.deepEqual(detail.captainAttestation.entries.sort(), [first.id, second.id].sort());
+
+  await lab.fleet.captainHold(parentID, first.id, { reason: "First call, revised?", origin: origin.id });
+  const stale = await lab.fleet.captainVerify(parentID, origin.id);
+  assert.equal(stale.ok, false);
+  assert.deepEqual(stale.stale, [first.id], "a changed question invalidates the earlier attestation");
+  await lab.fleet.captainComplete(parentID, origin.id, { taskIDs: [first.id] });
+  assert.equal((await lab.fleet.captainVerify(parentID, origin.id)).ok, true);
+
+  const third = await lab.intake({ slug: "third" });
+  await lab.fleet.captainHold(parentID, third.id, { reason: "Third call?", origin: origin.id });
+  const missing = await lab.fleet.captainVerify(parentID, origin.id);
+  assert.equal(missing.ok, false);
+  assert.deepEqual(missing.missing, [third.id]);
+  await assert.rejects(lab.fleet.captainComplete(parentID, origin.id, { none: true }), /held task\(s\) remain/);
+  await lab.fleet.captainComplete(parentID, origin.id, { taskIDs: [third.id] });
+  assert.equal((await lab.fleet.captainVerify(parentID, origin.id)).ok, true);
+
+  await lab.fleet.captainAnswer(parentID, first.id, "Yes.");
+  await lab.fleet.captainAnswer(parentID, second.id, "No.");
+  await lab.fleet.captainAnswer(parentID, third.id, "Later, but not now.");
+  assert.equal((await lab.fleet.captainVerify(parentID, origin.id)).ok, true, "answered calls remain durable");
+  await lab.fleet.captainComplete(parentID, origin.id, { none: true });
+  const verifiedEmpty = await lab.fleet.captainVerify(parentID, origin.id);
+  assert.equal(verifiedEmpty.ok, true);
+  assert.equal(verifiedEmpty.empty, true);
+});
+
+test("divergence reports a status-side close without resolving the held task", async () => {
+  const lab = harness();
+  const origin = await lab.intake({ slug: "origin" });
+  const task = await lab.intake({ slug: "diverged" });
+  await lab.fleet.captainHold(parentID, task.id, { reason: "Is the premise true?", origin: origin.id });
+  assert.deepEqual(await lab.fleet.captainDiverged(parentID), []);
+  await lab.fleet.captainStatusResolve(parentID, task.id);
+  const diverged = await lab.fleet.captainDiverged(parentID);
+  assert.deepEqual(diverged, [task.id]);
+  const status = await lab.fleet.status(parentID) as any;
+  const call = status.captain.calls.find(({ id }: { id: string }) => id === task.id);
+  assert.equal(call.diverged, true);
+  assert.equal(call.active, true, "divergence never closes the captain call");
+  assert.equal(call.closedBy, "resolved");
+  await lab.fleet.captainStatusReopen(parentID, task.id);
+  assert.deepEqual(await lab.fleet.captainDiverged(parentID), []);
+  await lab.fleet.captainStatusResolve(parentID, task.id);
+  await lab.fleet.captainAnswer(parentID, task.id, "The premise is false.");
+  assert.deepEqual(await lab.fleet.captainDiverged(parentID), [], "the captain's answer resolves the call");
+});
+
+test("PR settlement requires a declared event and records forge evidence, never captain words", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id, head } = await publishedShip(lab);
+  const origin = await lab.intake({ slug: "origin" });
+  await lab.fleet.captainHold(parentID, id, { reason: "Merge the reviewed PR?", origin: origin.id });
+  const url = "https://github.com/a/b/pull/1";
+  const policy = await lab.fleet.captainPrPolicy(parentID, id, { url, on: "merged", action: "close" });
+  assert.equal(policy.url, url);
+  assert.equal(policy.on, "merged");
+  assert.equal(policy.action, "close");
+  assert.ok(policy.fingerprint);
+  lab.state.review = { url, head, mergedHead: "merged-head", draft: false, open: false, mergeable: true,
+    state: "clean", checks: [], blockers: [] };
+  const settled = await lab.fleet.captainSettlePr(parentID, id, url) as any;
+  assert.equal(settled.settled, true);
+  assert.equal(settled.event, "merged");
+  assert.equal(settled.mode, "forge-closed");
+  const status = await lab.fleet.status(parentID, id) as any;
+  assert.equal(status.captain.active, false);
+  assert.equal(status.captain.resolutions[0].mode, "forge-closed");
+  assert.equal(status.captain.resolutions[0].text, undefined, "forge evidence is not the captain's words");
+  assert.match(status.captain.resolutions[0].evidence, /Forge PR merged/);
+  assert.equal(status.captain.resolutions[0].pr.event, "merged");
+  assert.equal((await lab.fleet.captainSettlePr(parentID, id, url) as any).replay, undefined,
+    "a settled policy is gone; a second poll is a no-op");
+});
+
+test("PR settlement refuses a mismatched terminal event, a changed question, and an unrelated PR", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id, head } = await publishedShip(lab);
+  const origin = await lab.intake({ slug: "origin" });
+  const url = "https://github.com/a/b/pull/1";
+  await lab.fleet.captainHold(parentID, id, { reason: "Merge the reviewed PR?", origin: origin.id });
+  await lab.fleet.captainPrPolicy(parentID, id, { url, on: "merged", action: "close" });
+  lab.state.review = { url, head, draft: false, open: false, mergeable: false, state: "closed", checks: [], blockers: [] };
+  await assert.rejects(lab.fleet.captainSettlePr(parentID, id, url), /can no longer reach the declared merged/);
+  let status = await lab.fleet.status(parentID, id) as any;
+  assert.equal(status.captain.active, true, "a mismatched terminal event leaves the hold open");
+  assert.equal(status.captain.prPolicy, undefined, "the impossible policy is dropped");
+
+  await lab.fleet.captainPrPolicy(parentID, id, { url, on: "merged", action: "close" });
+  await lab.fleet.captainHold(parentID, id, { reason: "A different question?", origin: origin.id });
+  status = await lab.fleet.status(parentID, id) as any;
+  assert.equal(status.captain.prPolicy, undefined, "re-holding invalidates the declared policy");
+  assert.equal((await lab.fleet.captainSettlePr(parentID, id, url) as any).settled, false);
+
+  const other = "https://github.com/a/b/pull/2";
+  await lab.fleet.captainPrPolicy(parentID, id, { url: other, on: "merged", action: "close" });
+  const refused = await lab.fleet.captainSettlePr(parentID, id, other) as any;
+  assert.equal(refused.settled, false);
+  assert.match(refused.reason, /not the task's recorded publication/);
+  assert.equal((await lab.fleet.status(parentID, id) as any).captain.active, true);
+});
+
+test("release PR settlement also waits for the declared event and leaves the work open", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id, head } = await publishedShip(lab);
+  const origin = await lab.intake({ slug: "origin" });
+  const url = "https://github.com/a/b/pull/1";
+  await lab.fleet.captainHold(parentID, id, { reason: "Close the release PR when it closes?", origin: origin.id });
+  await lab.fleet.captainPrPolicy(parentID, id, { url, on: "terminal", action: "release" });
+  lab.state.review = { url, head, draft: false, open: false, mergeable: false, state: "closed", checks: [], blockers: [] };
+  const settled = await lab.fleet.captainSettlePr(parentID, id, url) as any;
+  assert.equal(settled.settled, true);
+  assert.equal(settled.event, "closed");
+  assert.equal(settled.mode, "forge-released");
+  const status = await lab.fleet.status(parentID, id) as any;
+  assert.equal(status.captain.active, false);
+  assert.equal(status.captain.resolutions[0].mode, "forge-released");
+  assert.notEqual(status.status, "done", "forge release is not a completion");
+});
+
+test("legacy intake holds are not imported as captain calls", async () => {
+  const lab = harness();
+  const task = await lab.intake({ slug: "legacy" });
+  await lab.fleet.hold(parentID, task.id, "Legacy backlog hold, not a captain call.");
+  const detail = await lab.fleet.status(parentID, task.id) as any;
+  assert.equal(detail.hold, "Legacy backlog hold, not a captain call.");
+  assert.equal(detail.captain, undefined, "an intake hold is not a captain hold");
+  const status = await lab.fleet.status(parentID) as any;
+  assert.equal(status.captain.calls.length, 0, "no captain call is inferred from legacy hold state");
+  assert.equal((await lab.fleet.captainStatus(parentID)).calls.length, 0);
+});
+
+test("a retained scout report cannot be promoted or torn down before completion attestation", async () => {
+  const lab = harness();
+  const id = await lab.start({ kind: "scout" });
+  await lab.settle(id, { report: "Report with an unresolved captain question." }, 0);
+  assert.equal(lab.rows.get(id)!.status, "complete", "the report is retained, not torn down");
+  const verification = await lab.fleet.captainVerify(parentID, id);
+  assert.equal(verification.ok, false);
+  await assert.rejects(
+    lab.fleet.promote(parentID, id, { slug: "promoted", intent: "Implement the report.", authority: "Operator." }),
+    /Captain-call completion is not attested/);
+  lab.state.files.set("/annotations.json", JSON.stringify({ taskID: id, artifact: "artifact", annotations: [] }));
+  await assert.rejects(lab.fleet.importAnnotations(parentID, id, "/annotations.json"),
+    /Captain-call completion is not attested/);
+  await lab.fleet.captainComplete(parentID, id, { none: true });
+  assert.equal(lab.rows.get(id)!.status, "cleaned", "attestation unblocks the verified scout teardown");
+  const promoted = await lab.fleet.promote(parentID, id, {
+    slug: "promoted", intent: "Implement the report.", authority: "Operator.",
+  });
+  assert.equal(promoted.state, "pending");
+});
+
+test("retiring a captain-held work item does not resolve the call or release dependents", async () => {
+  const lab = harness();
+  const origin = await lab.intake({ slug: "origin" });
+  const id = await lab.start();
+  await lab.settle(id);
+  await lab.fleet.captainHold(parentID, id, { reason: "Keep this question open?", origin: origin.id });
+  const decision = await lab.approve(await lab.fleet.retire(parentID, id));
+  assert.equal(decision.state, "applied");
+  const status = await lab.fleet.status(parentID) as any;
+  const call = status.captain.calls.find(({ id: callID }: { id: string }) => callID === id);
+  assert.ok(call, "teardown leaves the captain call in Bearings");
+  assert.equal(call.active, true);
+  assert.equal((await lab.fleet.status(parentID, id) as any).status, "captain-held");
+  const dependent = await lab.intake({ slug: "dependent", dependencies: [id] });
+  await assert.rejects(lab.fleet.dispatch(parentID, dependent.id), /dependencies/,
+    "a held task does not satisfy a dependency even after its worker is retired");
+});
+
+test("forge refresh and restart reconciliation apply a declared PR settlement", async () => {
+  const lab = harness({ mode: "direct-PR", forge: "github" });
+  const { id, head } = await publishedShip(lab);
+  const origin = await lab.intake({ slug: "origin" });
+  const url = "https://github.com/a/b/pull/1";
+  await lab.fleet.captainHold(parentID, id, { reason: "Merge the reviewed PR?", origin: origin.id });
+  await lab.fleet.captainPrPolicy(parentID, id, { url, on: "merged", action: "close" });
+  lab.state.review = { url, head, mergedHead: "merged-head", draft: false, open: false, mergeable: true,
+    state: "clean", checks: [], blockers: [] };
+  const review = await lab.fleet.forge(parentID, id) as any;
+  assert.equal(review.settlement.settled, true);
+  assert.equal(review.settlement.mode, "forge-closed");
+  assert.equal((await lab.fleet.status(parentID, id) as any).captain.active, false);
+
+  const restarted = harness({ mode: "direct-PR", forge: "github" });
+  const second = await publishedShip(restarted);
+  const secondOrigin = await restarted.intake({ slug: "origin" });
+  await restarted.fleet.captainHold(parentID, second.id, { reason: "Merge the second PR?", origin: secondOrigin.id });
+  await restarted.fleet.captainPrPolicy(parentID, second.id, { url, on: "merged", action: "close" });
+  restarted.state.review = { url, head: second.head, mergedHead: "second-merged", draft: false, open: false,
+    mergeable: true, state: "clean", checks: [], blockers: [] };
+  await restarted.fleet.recover();
+  const recovered = await restarted.fleet.status(parentID, second.id) as any;
+  assert.equal(recovered.captain.active, false, "restart reconciliation settles the declared forge event");
+  assert.equal(recovered.captain.resolutions[0].mode, "forge-closed");
+});
+
+test("an unattested scout report does not satisfy a dependent task", async () => {
+  const lab = harness();
+  const scout = await lab.start({ kind: "scout" });
+  await lab.settle(scout, { report: "A report awaiting its captain-call inventory." }, 0);
+  const dependent = await lab.intake({ slug: "dependent", dependencies: [scout] });
+  await assert.rejects(lab.fleet.dispatch(parentID, dependent.id), /dependencies/,
+    "the report is not done while its captain-call inventory is unattested");
+  await lab.fleet.captainComplete(parentID, scout, { none: true });
+  const dispatched = await lab.fleet.dispatch(parentID, dependent.id) as { status: string };
+  assert.equal(dispatched.status, "running", "explicit empty attestation completes the report");
 });

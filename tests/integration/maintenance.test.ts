@@ -109,6 +109,7 @@ test("memory, report review, plugin upgrade and rollback keep custody on a real 
     assert.equal(state.status, "complete", JSON.stringify(state));
     return state;
   }, 20_000);
+  await call("fleet_captain_complete", { origin: task.id, none: true });
   await reply(await call("fleet_handoff", { id: task.id }), { feedback: "REVIEW_MARKER add a heading." });
   await approve(await call("fleet_feedback_route", { id: task.id }));
   await eventually(async () => {

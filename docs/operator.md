@@ -43,7 +43,8 @@ A replacement clone or a cross-filesystem copy requires its own project key.
 If registration changes delivery authority after a task was filed, record a new task under the current policy.
 
 Capture the operator's intent and scope, project, issue links, dependencies, and any model override before dispatch.
-`fleet_hold` parks a queued item; `fleet_unblock` releases the hold.
+`fleet_hold` parks a queued item; `fleet_unblock` releases that intake hold.
+A captain call is a different, durable record: use `fleet_captain_hold` and the completion gate below rather than treating an intake hold as a captain decision.
 `fleet_dispatch` enforces project capacity and dependencies and returns the exact child ID after admission.
 On a `no-mistakes-prod-only` project, explicitly classify internal work to select `direct-PR`; product or unspecified work stays on `no-mistakes`.
 A weaker delivery mode or wider merge authority needs a reason and a native decision.
@@ -145,6 +146,15 @@ After T09 completes, use `fleet_forge` to observe the actual GitHub state; norma
 
 For GitHub projects, dispatch and confirmed landing fast-forward the local base from `origin`; a diverged or dirty base refuses.
 Workers keep the base recorded when they started, so a sibling whose base has since moved needs retirement and a new task.
+
+## Captain calls and completion attestation
+
+A captain call is a durable task hold, never inferred from report prose, a review artifact, or an intake `fleet_hold`.
+Hold with `fleet_captain_hold`; resolve only with `fleet_captain_answer`/`fleet_captain_release` (the captain's exact words), `fleet_captain_reconcile` against a recorded `fleet_captain_reconcile_request`, or a declared `fleet_captain_pr_policy` settled by `fleet_captain_settle_pr`.
+Every report or visual review must end with `fleet_captain_complete` (a reviewed inventory or an explicit empty result); `fleet_captain_verify` checks that attestation, and promotion, report handoff, annotation import, scout teardown, and scout retirement all require it to pass, so a report cannot be marked done with an unattested captain-call inventory.
+`fleet_status`, `fleet_captain_status`, and `fleet_ahoy` are the Bearings surface for active calls, outcomes, divergences, and attestations; `fleet_captain_diverged` reports a status-side resolve against a still-active hold without closing anything.
+All of this is OC2-native and survives service restart with no main-firstmate bridge; existing legacy holds stay in legacy until answered there or explicitly re-registered with `fleet_captain_hold`.
+See [the captain-hold lifecycle](captain-hold-lifecycle.md) for the full record model, resolution semantics, and divergence/PR-settlement rules.
 
 ## Supervise and recover
 

@@ -4,7 +4,9 @@ import type { StateStore } from "../ports/state-store.ts";
 import { isDeepStrictEqual } from "node:util";
 import { terminalRun } from "./fleet-records.ts";
 import type {
-  Mode, PipelineDrive, PipelineRun, PipelineUpdate, Posture, Project, ProjectPolicy, Records, Task, TaskInput,
+  CaptainAttestation, CaptainAttestationEntry, CaptainHold, CaptainNote, CaptainPrPolicy, CaptainResolution,
+  CaptainResolutionMode, CaptainStatusDecision, Mode, PipelineDrive, PipelineRun, PipelineUpdate, Posture, Project,
+  ProjectPolicy, Records, Task, TaskInput,
 } from "./fleet-records.ts";
 import { artifactID, renderReviewArtifact, validateAnnotationFile } from "../review/artifact.ts";
 import { budgetReport, curateMemory, memoryContext, normalizeNote, noteCost } from "./memory.ts";
@@ -118,7 +120,25 @@ const taskKey = (id: string) => `tasks/${id}`;
 const projectKey = (id: string) => `projects/${id}`;
 const decisionKey = (id: string) => `decisions/${id}`;
 const validationKey = (id: string) => `validation/${id}`;
+const captainStatusKey = (id: string) => `captain-status/${id}`;
 const slug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const captainCloseModes = new Set<CaptainResolutionMode>(["answered", "reconciled", "forge-closed"]);
+const captainDayMs = 24 * 60 * 60 * 1_000;
+const captainAgedMs = 14 * captainDayMs;
+
+function captainQuestion(task: Task) {
+  const captain = task.captain;
+  return createHash("sha256").update(JSON.stringify([
+    captain?.reason, captain?.heldAt, captain?.lifecycle,
+  ])).digest("hex");
+}
+
+function captainPrFingerprint(task: Task) {
+  const captain = task.captain;
+  return createHash("sha256").update(JSON.stringify([
+    captain?.reason, captain?.heldAt, captain?.lifecycle, captain?.resolutions.length,
+  ])).digest("hex");
+}
 const maintenanceKinds = new Set<Operation["kind"]>(["drain", "resume"]);
 
 function bounded(text: string, limit: number) {
@@ -259,6 +279,361 @@ export class Fleet {
     });
   }
 
+  async captainHold(parentID: string, id: string, input: { reason: string; origin?: string; until?: number }) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    const reason = input.reason?.trim();
+    if (!reason || reason.length > 4_000) throw new Error("Supply a nonempty captain-hold reason of at most 4000 characters.");
+    if (input.until !== undefined && (!Number.isFinite(input.until) || input.until <= 0)) {
+      throw new Error("A captain-hold deferral must be a positive Unix timestamp in milliseconds.");
+    }
+    if (input.origin === id) throw new Error("A captain call must be held on a task other than its originating review.");
+    if (input.origin) await this.task(input.origin);
+    return this.serial.run(`task:${id}`, async () => {
+      const task = await this.task(id);
+      const prior = task.captain;
+      if (!prior?.active && await this.captainClosed(task)) {
+        throw new Error("A closed task cannot be held for the captain; file new work instead.");
+      }
+      const now = Date.now();
+      const active = prior?.active === true;
+      const captain: CaptainHold = active ? {
+        ...prior,
+        reason,
+        origin: input.origin ?? prior.origin,
+        until: input.until ?? prior.until,
+        prPolicy: undefined,
+      } : {
+        reason,
+        origin: input.origin ?? prior?.origin,
+        heldAt: now,
+        until: input.until,
+        lifecycle: (prior?.lifecycle ?? 0) + 1,
+        active: true,
+        resolutions: prior?.resolutions ?? [],
+        notes: prior?.notes ?? [],
+      };
+      const saved = await this.saveTask({ ...task, captain });
+      if (!active) await this.openCaptainStatus(id, now);
+      return this.captainView(saved);
+    });
+  }
+
+  async captainAnswer(
+    parentID: string, id: string, text: string, options: { release?: boolean; source?: string } = {},
+  ) {
+    return this.answerCaptain(parentID, id, text, options.release === true, options.source);
+  }
+
+  async captainRelease(parentID: string, id: string, text: string, source?: string) {
+    return this.answerCaptain(parentID, id, text, true, source);
+  }
+
+  private async answerCaptain(parentID: string, id: string, text: string, release: boolean, source?: string) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    if (typeof text !== "string" || !text.trim()) throw new Error("Record the captain's exact answer; it cannot be empty.");
+    if (text.length > 8_192) throw new Error("The captain answer exceeds the 8192-character limit.");
+    if (text.trim() === "reconcile") {
+      throw new Error("The answer value reconcile is reserved for re-checking reality; use the reconcile request and evidence path.");
+    }
+    const provenance = source?.trim() || "captain";
+    return this.serial.run(`task:${id}`, async () => {
+      const task = await this.task(id);
+      const captain = task.captain;
+      if (!captain) throw new Error("This task has no captain call to answer.");
+      const mode: CaptainResolutionMode = release ? "released" : "answered";
+      if (!captain.active) {
+        const last = captain.resolutions.at(-1);
+        if (last?.mode !== mode || last.text !== text) {
+          throw new Error("This captain call is already resolved; a changed answer or close mode is not an idempotent replay.");
+        }
+        if (captain.reconcile) await this.saveTask({ ...task, captain: { ...captain, reconcile: undefined } });
+        await this.closeCaptainStatus(id, mode, last.at);
+        return this.captainView(task);
+      }
+      if (release && (await this.posture()).mode === "away") {
+        throw new Error("Away posture cannot release a captain-held work item; the captain releases it in an attended session.");
+      }
+      const now = Date.now();
+      const resolution: CaptainResolution = { mode, at: now, source: provenance, text };
+      const next: CaptainHold = {
+        ...captain,
+        active: false,
+        closedAt: now,
+        resolutions: [...captain.resolutions, resolution],
+        reconcile: undefined,
+        prPolicy: undefined,
+      };
+      const saved = await this.saveTask({ ...task, captain: next });
+      await this.closeCaptainStatus(id, mode, now);
+      return this.captainView(saved);
+    });
+  }
+
+  async captainReconcileRequest(parentID: string, id: string, input: { source: string; note?: string }) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    const source = input.source?.trim();
+    if (!source) throw new Error("Supply the source that requested reconciliation.");
+    return this.serial.run(`task:${id}`, async () => {
+      const task = await this.task(id);
+      const captain = task.captain;
+      if (!captain?.active) throw new Error("Only an active captain call can receive a reconcile request.");
+      if (captain.reconcile) return captain.reconcile;
+      const request = {
+        at: Date.now(), source, note: input.note?.trim() || undefined, lifecycle: captain.lifecycle,
+        question: captainQuestion(task),
+      };
+      await this.saveTask({ ...task, captain: { ...captain, reconcile: request } });
+      return request;
+    });
+  }
+
+  async captainReconcileList(parentID: string) {
+    await this.requireLiaison(parentID);
+    const tasks = await this.records.list<Task>("tasks/");
+    return tasks.filter((task) => task.captain?.active && task.captain.reconcile).map((task) => ({
+      id: task.id, project: task.project, slug: task.slug, reason: task.captain!.reason,
+      request: task.captain!.reconcile,
+    }));
+  }
+
+  async captainReconcile(
+    parentID: string, id: string, action: "close" | "note", text: string, source?: string,
+  ) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    if (action !== "close" && action !== "note") throw new Error("Reconcile action must be close or note.");
+    if (typeof text !== "string" || !text.trim()) {
+      throw new Error(action === "close" ? "Reconcile close requires the evidence that made the call moot." :
+        "Reconcile note requires a note about the still-active call.");
+    }
+    const provenance = source?.trim() || "reconcile";
+    return this.serial.run(`task:${id}`, async () => {
+      const task = await this.task(id);
+      const captain = task.captain;
+      if (!captain?.active) throw new Error("Only an active captain call can be reconciled.");
+      if (!captain.reconcile) {
+        throw new Error("Reconciliation requires a pending request created by the captain's selection; it is not a standalone close path.");
+      }
+      if (captain.reconcile.lifecycle !== captain.lifecycle || captain.reconcile.question !== captainQuestion(task)) {
+        throw new Error("The reconcile request belongs to an earlier hold question or lifecycle; request a fresh reconciliation.");
+      }
+      const now = Date.now();
+      if (action === "note") {
+        const note: CaptainNote = { at: now, source: provenance, text };
+        const saved = await this.saveTask({
+          ...task,
+          captain: { ...captain, notes: [...captain.notes, note], reconcile: undefined },
+        });
+        return { task: id, action, held: true, note, captain: this.captainView(saved) };
+      }
+      const resolution: CaptainResolution = { mode: "reconciled", at: now, source: provenance, evidence: text };
+      const next: CaptainHold = {
+        ...captain,
+        active: false,
+        closedAt: now,
+        resolutions: [...captain.resolutions, resolution],
+        reconcile: undefined,
+        prPolicy: undefined,
+      };
+      const saved = await this.saveTask({ ...task, captain: next });
+      await this.closeCaptainStatus(id, "reconciled", now);
+      return { task: id, action, held: false, resolution, captain: this.captainView(saved) };
+    });
+  }
+
+  async captainComplete(
+    parentID: string, originID: string, input: { none?: boolean; taskIDs?: readonly string[] },
+  ) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    const ids = [...new Set(input.taskIDs ?? [])];
+    if (input.none === true && ids.length) throw new Error("Supply either an explicit empty inventory or task IDs, not both.");
+    if (input.none !== true && !ids.length) throw new Error("Supply an explicit empty inventory or the reviewed captain-held task IDs.");
+    const result = await this.serial.run(`task:${originID}`, async () => {
+      const origin = await this.task(originID);
+      const now = Date.now();
+      if ((await this.captainStatusRecord(originID))?.state === "open") {
+        throw new Error("Cannot attest a captain-call inventory while the origin has an open keyed status decision.");
+      }
+      if (input.none === true) {
+        const active = await this.activeCaptainForOrigin(originID);
+        if (active.length) {
+          throw new Error(`Cannot attest an empty captain-call inventory while held task(s) remain: ${active.map(({ id }) => id).join(", ")}`);
+        }
+        const attestation: CaptainAttestation = { at: now, empty: true, entries: [] };
+        await this.saveTask({ ...origin, captainAttestation: attestation });
+        return { origin: originID, attestedAt: now, empty: true, entries: [] as CaptainAttestationEntry[] };
+      }
+      const entries = new Map<string, CaptainAttestationEntry>(
+        (origin.captainAttestation?.entries ?? []).map((entry) => [entry.id, entry]),
+      );
+      for (const id of ids) {
+        if (id === originID) throw new Error("The originating task cannot be its own captain-call inventory entry.");
+        const task = await this.task(id);
+        const captain = task.captain;
+        if (!captain) throw new Error(`Task ${id} has no captain-call record to attest.`);
+        if (captain.origin && captain.origin !== originID) {
+          throw new Error(`Task ${id} was held for a different origin and cannot enter this inventory.`);
+        }
+        if (!captain.active && !captain.resolutions.length) {
+          throw new Error(`Task ${id} has no durable captain-call outcome to attest.`);
+        }
+        entries.set(id, {
+          id, lifecycle: captain.lifecycle, resolutions: captain.resolutions.length, question: captainQuestion(task),
+        });
+      }
+      const active = await this.activeCaptainForOrigin(originID);
+      const missing = active.filter((task) => {
+        const entry = entries.get(task.id);
+        return !entry || entry.lifecycle !== task.captain!.lifecycle || entry.question !== captainQuestion(task);
+      });
+      if (missing.length) {
+        throw new Error(`The captain-call inventory is incomplete; held task(s) still need attestation: ${missing.map(({ id }) => id).join(", ")}`);
+      }
+      const attestation: CaptainAttestation = { at: now, empty: false, entries: [...entries.values()] };
+      await this.saveTask({ ...origin, captainAttestation: attestation });
+      for (const task of active) await this.transferCaptainStatus(task.id, now);
+      return { origin: originID, attestedAt: now, empty: false, entries: attestation.entries };
+    });
+    // Attestation can unblock scout teardown, which must not erase a report before this gate passed.
+    await this.captureReport(originID).catch(() => undefined);
+    return result;
+  }
+
+  async captainVerify(parentID: string, originID: string) {
+    await this.requireLiaison(parentID);
+    return this.captainVerifyResult(originID);
+  }
+
+  async captainDiverged(parentID: string) {
+    await this.requireLiaison(parentID);
+    return (await this.captainBoard()).diverged.map((call) => String(call.id));
+  }
+
+  async captainStatus(parentID: string) {
+    await this.requireLiaison(parentID);
+    return this.captainBoard();
+  }
+
+  async captainStatusResolve(parentID: string, id: string) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    return this.serial.run(`task:${id}`, async () => {
+      await this.task(id);
+      const status = await this.captainStatusRecord(id);
+      if (!status) throw new Error("This task has no keyed status decision to resolve.");
+      const now = Date.now();
+      const next: CaptainStatusDecision = { ...status, state: "closed", closedAt: now, closedBy: "resolved" };
+      await this.records.set(captainStatusKey(id), next);
+      return next;
+    });
+  }
+
+  async captainStatusReopen(parentID: string, id: string) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    return this.serial.run(`task:${id}`, async () => {
+      await this.task(id);
+      const prior = await this.captainStatusRecord(id);
+      const now = Date.now();
+      const next: CaptainStatusDecision = {
+        id, state: "open", openedAt: now, generation: (prior?.generation ?? 0) + 1,
+      };
+      await this.records.set(captainStatusKey(id), next);
+      return next;
+    });
+  }
+
+  async captainPrPolicy(
+    parentID: string, id: string, input: { url: string; on: "merged" | "closed" | "terminal"; action: "close" | "release" },
+  ) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(input.url)) {
+      throw new Error("PR settlement requires a canonical github.com pull request URL.");
+    }
+    if (!["merged", "closed", "terminal"].includes(input.on)) throw new Error("PR settlement event must be merged, closed, or terminal.");
+    if (!["close", "release"].includes(input.action)) throw new Error("PR settlement action must be close or release.");
+    return this.serial.run(`task:${id}`, async () => {
+      const task = await this.task(id);
+      const captain = task.captain;
+      if (!captain?.active) throw new Error("Declare a PR settlement policy only on an active captain call.");
+      const now = Date.now();
+      const policy: CaptainPrPolicy = {
+        url: input.url, on: input.on, action: input.action, declaredAt: now,
+        fingerprint: captainPrFingerprint(task), occurrence: captain.resolutions.length + 1,
+      };
+      await this.saveTask({ ...task, captain: { ...captain, prPolicy: policy } });
+      return policy;
+    });
+  }
+
+  async captainSettlePr(parentID: string, id: string, url: string) {
+    await this.requireLiaison(parentID);
+    return this.settlePrForTask(parentID, id, url);
+  }
+
+  private async settlePrForTask(parentID: string, id: string, url: string) {
+    return this.serial.run(`task:${id}`, async () => {
+      const task = await this.task(id);
+      const captain = task.captain;
+      const policy = captain?.prPolicy;
+      if (!captain || !policy || policy.url !== url) return { settled: false, reason: "no matching PR settlement policy" };
+      if (!captain.active) {
+        const last = captain.resolutions.at(-1);
+        const replay = last?.pr?.url === url && (last.mode === "forge-closed" || last.mode === "forge-released");
+        await this.saveTask({ ...task, captain: { ...captain, prPolicy: undefined } });
+        if (replay) await this.closeCaptainStatus(id, last.mode, last.at);
+        return replay ? { settled: true, replay: true, mode: last.mode } : { settled: false, reason: "the captain call is no longer active" };
+      }
+      if (policy.fingerprint !== captainPrFingerprint(task)) {
+        await this.saveTask({ ...task, captain: { ...captain, prPolicy: undefined } });
+        throw new Error("The captain question changed after the PR settlement policy was declared; the hold stays open.");
+      }
+      const worker = await this.workers.get(id);
+      if (worker?.publication?.receipt?.prURL !== url) {
+        return { settled: false, reason: "the declared PR is not the task's recorded publication" };
+      }
+      const project = await this.project(task.project, true);
+      const review = await this.platform.workers(project).review(parentID, id, project.mergeMethod ?? "squash");
+      if (review.url !== url) return { settled: false, reason: "the forge review is for a different pull request" };
+      const event: "merged" | "closed" | undefined = review.mergedHead || review.state === "merged"
+        ? "merged" : !review.open ? "closed" : undefined;
+      if (!event) return { settled: false, reason: "the pull request is not in a terminal state" };
+      if (policy.on !== "terminal" && policy.on !== event) {
+        await this.saveTask({ ...task, captain: { ...captain, prPolicy: undefined } });
+        throw new Error(`The pull request is ${event} and can no longer reach the declared ${policy.on} event; the hold stays open.`);
+      }
+      if (policy.action === "release" && (await this.posture()).mode === "away") {
+        return { settled: false, reason: "away posture defers a release settlement" };
+      }
+      const now = Date.now();
+      const mode: CaptainResolutionMode = policy.action === "close" ? "forge-closed" : "forge-released";
+      const evidence = `Forge PR ${event}: ${url}\nObserved at: ${new Date(now).toISOString()}\nSettlement policy: ${policy.on} -> ${policy.action}`;
+      const resolution: CaptainResolution = {
+        mode, at: now, source: "forge", evidence,
+        pr: { url, event, observedAt: now, action: policy.action },
+      };
+      const next: CaptainHold = {
+        ...captain,
+        active: false,
+        closedAt: now,
+        resolutions: [...captain.resolutions, resolution],
+        reconcile: undefined,
+        prPolicy: undefined,
+      };
+      const saved = await this.saveTask({ ...task, captain: next });
+      await this.closeCaptainStatus(id, mode, now);
+      return {
+        settled: true, replay: false, event, action: policy.action, mode, observedAt: now,
+        captain: this.captainView(saved),
+      };
+    });
+  }
+
   async dispatch(parentID: string, id: string) {
     await this.requireLiaison(parentID);
     await this.requireOpen();
@@ -266,6 +641,11 @@ export class Fleet {
     return this.serial.run(`project:${project}`, () => this.serial.run(`task:${id}`, async () => {
       const task = await this.task(id);
       if (task.hold) throw new Error(`Task is held: ${task.hold}`);
+      if (task.captain?.active) throw new Error(`Task is captain-held: ${task.captain.reason}`);
+      const captainResolution = task.captain?.resolutions.at(-1);
+      if (!task.captain?.active && captainResolution && captainCloseModes.has(captainResolution.mode)) {
+        throw new Error(`Task is closed by its captain-call ${captainResolution.mode} outcome.`);
+      }
       if ((await Promise.all((task.dependencies ?? []).map((dependency) => this.finished(dependency)))).some((done) => !done)) {
         throw new Error("Task dependencies are not complete.");
       }
@@ -326,6 +706,7 @@ export class Fleet {
     await this.requireOpen();
     const task = await this.task(id);
     if (task.kind !== "ship") throw new Error("Scouts cannot land changes.");
+    if (task.captain?.active) throw new Error(`Resolve the captain call before landing: ${task.captain.reason}`);
     const project = await this.project(task.project, true);
     const fresh = await this.platform.workers(project).status(parentID, id);
     const worker = await this.workers.get(id);
@@ -370,6 +751,7 @@ export class Fleet {
     const task = await this.task(taskID);
     const worker = await this.workers.get(taskID);
     const posture = await this.posture();
+    if (task.captain?.active) throw new Error(`Resolve the captain call before publishing: ${task.captain.reason}`);
     if (task.kind !== "ship" || task.mode !== "direct-PR" || (await this.project(task.project, true)).forge !== "github") {
       throw new Error("Only a direct-PR ship in an authorized GitHub project can use Firstmate publication.");
     }
@@ -408,6 +790,7 @@ export class Fleet {
     await this.requireLiaison(parentID);
     const task = await this.task(taskID);
     const worker = await this.workers.get(taskID);
+    if (task.captain?.active) throw new Error(`Resolve the captain call before validation: ${task.captain.reason}`);
     if (task.kind !== "ship" || task.mode !== "no-mistakes" || worker?.status !== "complete" ||
       worker.completion?.workspace.head !== head || !worker.completion.workspace.clean || !worker.completion.workspace.commitCount) {
       throw new Error("Validation requires an exact clean, committed no-mistakes ship head.");
@@ -427,6 +810,7 @@ export class Fleet {
   async retire(parentID: string, taskID: string) {
     await this.requireLiaison(parentID);
     const task = await this.task(taskID);
+    if (task.kind === "scout" && task.report) await this.requireCaptainCompletion(taskID);
     if (await this.records.get(validationKey(taskID))) throw new Error("Release validation custody before retiring the workspace.");
     const workers = this.platform.workers(await this.project(task.project, true));
     return this.request(parentID, { kind: "retire", taskID, ...await workers.retirement(parentID, taskID) });
@@ -439,6 +823,9 @@ export class Fleet {
       if (status !== "review" && status !== "closed") return this.event({ sessionID: id, id: `supervise:${id}` });
       const project = await this.project(contract!.project, true);
       await this.platform.workers(project).superviseReview(this.parentID, id);
+      const task = await this.task(id);
+      const policy = task.captain?.active ? task.captain.prPolicy : undefined;
+      if (policy) await this.settlePrForTask(this.parentID, id, policy.url).catch(() => undefined);
     }));
     const failed = results.find((result) => result.status === "rejected");
     if (failed) throw failed.reason;
@@ -496,7 +883,12 @@ export class Fleet {
     await this.requireLiaison(parentID);
     const task = await this.task(id);
     const project = await this.project(task.project, true);
-    return this.platform.workers(project).review(parentID, id, project.mergeMethod ?? "squash");
+    const review = await this.platform.workers(project).review(parentID, id, project.mergeMethod ?? "squash");
+    const policy = task.captain?.active ? task.captain.prPolicy : undefined;
+    if (!policy) return review;
+    const settlement = await this.settlePrForTask(parentID, id, policy.url)
+      .catch((error: unknown) => ({ settled: false, error: errorText(error) }));
+    return { ...review, settlement };
   }
 
   async interrupt(parentID: string, id: string) {
@@ -521,6 +913,7 @@ export class Fleet {
     await this.requireLiaison(parentID);
     const scout = await this.task(scoutID);
     if (scout.kind !== "scout" || !scout.report) throw new Error("A settled scout report is required for promotion.");
+    await this.requireCaptainCompletion(scoutID);
     const { task } = await this.prepare({ ...input, kind: "ship", project: scout.project, base: scout.base });
     return this.request(parentID, {
       kind: "promote", task: { ...task, promotedFrom: scout.id }, reportTurn: scout.report.turnID,
@@ -550,25 +943,28 @@ export class Fleet {
     await this.requireLiaison(parentID);
     if (id) {
       const task = await this.task(id);
-      const [worker, pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence] = await Promise.all([
+      const [worker, pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence, captainStatus, captainVerification] = await Promise.all([
         this.workers.get(id), this.records.get<PipelineRun>(`pipeline/${id}`),
         this.records.get<Validation>(validationKey(id)), this.records.list(`feedback/${id}/`),
         this.records.list<MergeHandoff>(`merge-handoffs/${id}/`),
         this.records.list<ImportedMergeEvidence>(`merge-evidence/${id}/`),
+        this.captainStatusRecord(id), this.captainVerifyResult(id),
       ]);
       return {
         ...this.taskView(task, worker, true), pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence,
+        captainStatus, captainVerification,
       };
     }
     if (cursor && !/^ses_[a-f0-9]{32}$/.test(cursor)) throw new Error("Supply a cursor from the preceding fleet page.");
     const count = Math.min(100, Math.max(1, limit));
-    const [tasks, projects, posture] = await Promise.all([
+    const [tasks, projects, posture, captain] = await Promise.all([
       this.records.list<Task>("tasks/", count + 1, cursor), this.records.list<Project>("projects/"), this.posture(),
+      this.captainBoard(),
     ]);
     const rows = await Promise.all(tasks.slice(0, count).map(async (task) => this.taskView(task, await this.workers.get(task.id))));
     return {
       liaison: parentID, posture, maintenance: await this.records.get<Maintenance>("maintenance"), projects, total: cursor || tasks.length > count ? undefined : tasks.length,
-      next: tasks.length > count ? rows.at(-1)?.id : undefined, tasks: rows,
+      next: tasks.length > count ? rows.at(-1)?.id : undefined, tasks: rows, captain,
     };
   }
 
@@ -584,7 +980,7 @@ export class Fleet {
     return {
       open: decisions.filter(({ state }) => state === "pending" || state === "applying").map((entry) => this.summary(entry)),
       recent: decisions.slice(0, 20).map((entry) => this.summary(entry)),
-      fleet, enriched,
+      fleet, enriched, captain: "tasks" in fleet ? fleet.captain : undefined,
     };
   }
 
@@ -635,6 +1031,7 @@ export class Fleet {
     await this.requireLiaison(parentID);
     await this.requireOpen();
     const task = await this.task(id);
+    await this.requireCaptainCompletion(id);
     const file = validateAnnotationFile(await this.platform.readAnnotations(path), id);
     if (!await this.records.get(`artifacts/${id}/${file.artifact}`)) {
       throw new Error("No matching review artifact was recorded for this task.");
@@ -1045,6 +1442,8 @@ export class Fleet {
     for (const validation of validations) {
       if (validation.drive || validation.noticePending) this.launchValidation(validation.taskID);
     }
+    await Promise.allSettled(tasks.filter((task) => task.captain?.active && task.captain.prPolicy).map((task) =>
+      this.settlePrForTask(this.parentID, task.id, task.captain!.prPolicy!.url)));
   }
 
   private scoutReport(worker?: WorkerRecord) {
@@ -1057,10 +1456,13 @@ export class Fleet {
     const worker = await this.workers.get(id);
     if (!this.scoutReport(worker)) return;
     const task = await this.retainReport(id);
-    if (task.report && worker?.completion?.wake !== "pending") {
-      const project = await this.project(task.project, true);
-      await this.platform.workers(project).retireScout(this.parentID, id, task.report.turnID);
-    }
+    if (!task.report || worker?.completion?.wake === "pending") return;
+    // A retained report is not a completed review. Teardown cannot erase the
+    // source until the captain-call inventory has been explicitly attested.
+    const verification = await this.captainVerifyResult(id);
+    if (!verification.ok) return;
+    const project = await this.project(task.project, true);
+    await this.platform.workers(project).retireScout(this.parentID, id, task.report.turnID);
   }
 
   private async requireOpen() {
@@ -1169,19 +1571,224 @@ export class Fleet {
     return task;
   }
 
+  private async captainClosed(task: Task) {
+    const last = task.captain?.resolutions.at(-1);
+    if (!task.captain?.active && last && captainCloseModes.has(last.mode)) return true;
+    const worker = await this.workers.get(task.id);
+    return !!worker && (worker.status === "cleaned" || worker.retired === true);
+  }
+
+  private async activeCaptainForOrigin(origin: string) {
+    const tasks = await this.records.list<Task>("tasks/");
+    return tasks.filter((task) => task.captain?.active &&
+      (task.captain.origin === origin || task.captain.origin === undefined));
+  }
+
+  private async captainStatusRecord(id: string) {
+    return this.records.get<CaptainStatusDecision>(captainStatusKey(id));
+  }
+
+  private async openCaptainStatus(id: string, at: number) {
+    const prior = await this.captainStatusRecord(id);
+    const next: CaptainStatusDecision = {
+      id, state: "open", openedAt: at, generation: (prior?.generation ?? 0) + 1,
+    };
+    await this.records.set(captainStatusKey(id), next);
+    return next;
+  }
+
+  private async closeCaptainStatus(
+    id: string, by: NonNullable<CaptainStatusDecision["closedBy"]>, at: number,
+  ) {
+    const prior = await this.captainStatusRecord(id);
+    if (!prior) return;
+    await this.records.set(captainStatusKey(id), { ...prior, state: "closed", closedAt: at, closedBy: by });
+  }
+
+  private async transferCaptainStatus(id: string, at: number) {
+    const prior = await this.captainStatusRecord(id);
+    if (prior?.state !== "open") return;
+    await this.records.set(captainStatusKey(id), {
+      ...prior, state: "closed", closedAt: at, closedBy: "captain-held",
+    });
+  }
+
+  private captainView(task: Task) {
+    const captain = task.captain;
+    if (!captain) return undefined;
+    return {
+      active: captain.active,
+      reason: captain.reason,
+      origin: captain.origin,
+      heldAt: captain.heldAt,
+      until: captain.until,
+      lifecycle: captain.lifecycle,
+      closedAt: captain.closedAt,
+      resolutions: captain.resolutions,
+      notes: captain.notes,
+      reconcile: captain.reconcile,
+      prPolicy: captain.prPolicy
+        ? { url: captain.prPolicy.url, on: captain.prPolicy.on, action: captain.prPolicy.action,
+          declaredAt: captain.prPolicy.declaredAt, occurrence: captain.prPolicy.occurrence }
+        : undefined,
+    };
+  }
+
+  private async captainBoard() {
+    const [tasks, statuses] = await Promise.all([
+      this.records.list<Task>("tasks/"), this.records.list<CaptainStatusDecision>("captain-status/"),
+    ]);
+    const byID = new Map(statuses.map((status) => [status.id, status]));
+    const now = Date.now();
+    const calls: Record<string, unknown>[] = [];
+    const outcomes: Record<string, unknown>[] = [];
+    const attestations: Record<string, unknown>[] = [];
+    for (const task of tasks) {
+      const captain = task.captain;
+      if (captain) {
+        const status = byID.get(task.id);
+        const bucket = !captain.active ? "resolved"
+          : captain.until !== undefined && captain.until > now ? "dated"
+          : now - captain.heldAt >= captainAgedMs ? "aged" : "live";
+        const diverged = captain.active && status?.state === "closed" && status.closedBy === "resolved";
+        const last = captain.resolutions.at(-1);
+        const entry = {
+          id: task.id, project: task.project, slug: task.slug, kind: task.kind, origin: captain.origin,
+          reason: captain.reason, heldAt: captain.heldAt, until: captain.until, lifecycle: captain.lifecycle,
+          bucket, active: captain.active, actionable: captain.active && bucket === "live",
+          status: status?.state ?? "open", closedBy: status?.closedBy, diverged,
+          resolutionCount: captain.resolutions.length,
+          reconcilePending: !!captain.reconcile,
+          prPolicy: captain.prPolicy
+            ? { url: captain.prPolicy.url, on: captain.prPolicy.on, action: captain.prPolicy.action }
+            : undefined,
+          lastOutcome: last ? { mode: last.mode, at: last.at, source: last.source } : undefined,
+        };
+        if (captain.active) calls.push(entry);
+        for (const resolution of captain.resolutions) {
+          outcomes.push({
+            id: task.id, project: task.project, slug: task.slug, origin: captain.origin,
+            mode: resolution.mode, at: resolution.at, source: resolution.source,
+            answer: resolution.text, evidence: resolution.evidence, pr: resolution.pr,
+          });
+        }
+      }
+      if (task.captainAttestation) {
+        attestations.push({
+          origin: task.id, at: task.captainAttestation.at, empty: task.captainAttestation.empty,
+          entries: task.captainAttestation.entries.map(({ id }) => id),
+        });
+      }
+    }
+    calls.sort((a, b) => Number(a.heldAt) - Number(b.heldAt));
+    outcomes.sort((a, b) => Number(b.at) - Number(a.at));
+    return {
+      calls,
+      outcomes: outcomes.slice(0, 20),
+      diverged: calls.filter((call) => call.diverged),
+      attestations,
+    };
+  }
+
+  private async captainVerifyResult(originID: string) {
+    const origin = await this.task(originID);
+    const attestation = origin.captainAttestation;
+    const entries = new Map<string, CaptainAttestationEntry>(
+      (attestation?.entries ?? []).map((entry) => [entry.id, entry]),
+    );
+    const missing: string[] = [];
+    const stale: string[] = [];
+    const openedAfter: string[] = [];
+    if (attestation) {
+      for (const entry of attestation.entries) {
+        const task = await this.records.get<Task>(taskKey(entry.id));
+        const captain = task?.captain;
+        if (!task || !captain) {
+          stale.push(entry.id);
+          continue;
+        }
+        if (captain.origin && captain.origin !== originID) {
+          stale.push(entry.id);
+          continue;
+        }
+        if (captain.active) {
+          if (entry.lifecycle !== captain.lifecycle || entry.question !== captainQuestion(task)) {
+            stale.push(entry.id);
+            continue;
+          }
+          const status = await this.captainStatusRecord(entry.id);
+          if (status?.state === "open") openedAfter.push(entry.id);
+        } else if (!captain.resolutions.length) {
+          stale.push(entry.id);
+        }
+      }
+    }
+    const originStatus = await this.captainStatusRecord(originID);
+    if (originStatus?.state === "open" && (!attestation || originStatus.openedAt > attestation.at)) {
+      openedAfter.push(originID);
+    }
+    const active = await this.activeCaptainForOrigin(originID);
+    for (const task of active) {
+      const entry = entries.get(task.id);
+      if (!entry) missing.push(task.id);
+      else if (entry.lifecycle !== task.captain!.lifecycle || entry.question !== captainQuestion(task)) {
+        if (!stale.includes(task.id)) stale.push(task.id);
+      }
+    }
+    return {
+      ok: !!attestation && !missing.length && !stale.length && !openedAfter.length,
+      origin: originID,
+      attestedAt: attestation?.at,
+      empty: attestation?.empty ?? false,
+      missing, stale, openedAfter,
+    };
+  }
+
+  private async requireCaptainCompletion(originID: string) {
+    const result = await this.captainVerifyResult(originID);
+    if (result.ok) return result;
+    const reasons = [
+      ...result.missing.map((id) => `unattested ${id}`),
+      ...result.stale.map((id) => `stale ${id}`),
+      ...result.openedAfter.map((id) => `new status decision ${id}`),
+    ];
+    throw new Error(`Captain-call completion is not attested for ${originID}${reasons.length ? `: ${reasons.join(", ")}` : ""}. ` +
+      "Run fleet_captain_complete with the reviewed inventory or an explicit empty result.");
+  }
+
   private async finished(id: string) {
     const [task, worker] = await Promise.all([this.task(id), this.workers.get(id)]);
-    return task.kind === "scout" ? !!task.report : worker?.status === "cleaned" && !worker.retired;
+    if (task.captain?.active) return false;
+    const last = task.captain?.resolutions.at(-1);
+    if (last && captainCloseModes.has(last.mode)) return true;
+    if (task.kind === "scout") {
+      if (!task.report) return false;
+      return (await this.captainVerifyResult(id)).ok;
+    }
+    return worker?.status === "cleaned" && !worker.retired;
   }
 
   private taskView(task: Task, worker?: WorkerRecord, detail = false) {
+    const captain = task.captain;
+    const last = captain?.resolutions.at(-1);
+    const captainClosed = !!captain && !captain.active && !!last && captainCloseModes.has(last.mode);
+    const workerActive = !!worker && worker.status !== "cleaned" && worker.status !== "stale" && !worker.retired;
+    const status = captain?.active
+      ? workerActive ? worker!.status : "captain-held"
+      : captainClosed ? "done"
+      : task.report ? "reported" : worker?.retired ? "retired" : worker?.status ?? (task.hold ? "held" : task.dispatchRequested ? "dispatching" : "queued");
     return {
       id: task.id, project: task.project, slug: task.slug, kind: task.kind, base: task.base, mode: task.mode, yolo: task.yolo,
-      status: task.report ? "reported" : worker?.retired ? "retired" : worker?.status ?? (task.hold ? "held" : task.dispatchRequested ? "dispatching" : "queued"),
+      status,
       createdAt: task.createdAt, hold: task.hold, sessionID: worker?.id, worktree: worker?.directory, head: worker?.lastObservedHead,
       branch: worker?.branch, updatedAt: worker?.updatedAt, outcome: worker?.completion?.outcome, wake: worker?.completion?.wake,
       landedHead: worker?.receipt?.head, cleanup: worker?.cleanup, prURL: worker?.publication?.receipt?.prURL,
       error: worker?.error ?? task.error, promotedFrom: task.promotedFrom,
+      captain: this.captainView(task),
+      captainAttestation: task.captainAttestation
+        ? { at: task.captainAttestation.at, empty: task.captainAttestation.empty,
+          entries: task.captainAttestation.entries.map(({ id }) => id) }
+        : undefined,
       ...(detail ? {
         intent: task.intent, authority: task.authority, model: task.model, issues: task.issues, dependencies: task.dependencies,
         report: task.report?.text, evidence: worker?.completion?.workspace, validation: worker?.completion?.validation,
@@ -1257,6 +1864,7 @@ export class Fleet {
       }
       case "review": {
         const task = await this.task(operation.taskID);
+        await this.requireCaptainCompletion(task.id);
         const turnID = task.report?.turnID ?? (await this.workers.get(task.id))?.completion?.turnID;
         if (turnID !== operation.turnID) throw new Error("The report changed after it was handed off.");
         if (operation.feedback?.trim()) await this.recordFeedback(task, { source: "operator review", text: operation.feedback });

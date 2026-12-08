@@ -41,6 +41,76 @@ export interface TaskInput {
   sensitive?: boolean;
 }
 
+export type CaptainResolutionMode = "answered" | "released" | "reconciled" | "forge-closed" | "forge-released";
+
+export interface CaptainResolution {
+  mode: CaptainResolutionMode;
+  at: number;
+  source: string;
+  text?: string;
+  evidence?: string;
+  pr?: { url: string; event: "merged" | "closed"; observedAt: number; action: "close" | "release" };
+}
+
+export interface CaptainNote {
+  at: number;
+  source: string;
+  text: string;
+}
+
+export interface CaptainReconcileRequest {
+  at: number;
+  source: string;
+  note?: string;
+  lifecycle: number;
+  question: string;
+}
+
+export interface CaptainPrPolicy {
+  url: string;
+  on: "merged" | "closed" | "terminal";
+  action: "close" | "release";
+  declaredAt: number;
+  fingerprint: string;
+  occurrence: number;
+}
+
+export interface CaptainHold {
+  reason: string;
+  origin?: string;
+  heldAt: number;
+  until?: number;
+  lifecycle: number;
+  active: boolean;
+  closedAt?: number;
+  resolutions: readonly CaptainResolution[];
+  notes: readonly CaptainNote[];
+  reconcile?: CaptainReconcileRequest;
+  prPolicy?: CaptainPrPolicy;
+}
+
+export interface CaptainAttestationEntry {
+  id: string;
+  lifecycle: number;
+  resolutions: number;
+  question: string;
+}
+
+export interface CaptainAttestation {
+  at: number;
+  empty: boolean;
+  entries: readonly CaptainAttestationEntry[];
+}
+
+export interface CaptainStatusDecision {
+  id: string;
+  state: "open" | "closed";
+  openedAt: number;
+  closedAt?: number;
+  closedBy?: "resolved" | "captain-held" | CaptainResolutionMode;
+  generation: number;
+}
+
 export interface Task extends TaskInput {
   id: string;
   base: string;
@@ -50,6 +120,8 @@ export interface Task extends TaskInput {
   createdAt: number;
   dispatchRequested?: boolean;
   hold?: string;
+  captain?: CaptainHold;
+  captainAttestation?: CaptainAttestation;
   promotedFrom?: string;
   report?: { text: string; turnID: string };
   error?: string;

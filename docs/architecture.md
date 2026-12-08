@@ -59,7 +59,7 @@ Avoid concurrent manual Git operations on the target checkout while landing.
 
 ## Fleet boundaries
 
-Fleet storage holds project bindings, queued tasks, approvals, feedback, tiered memory, cold-archive records, and validation receipts; OpenCode owns the actual sessions and forms.
+Fleet storage holds project bindings, queued tasks, approvals, feedback, tiered memory, cold-archive records, validation receipts, captain holds with exact answers and reconcile evidence, keyed status decisions, PR settlement declarations, and completion attestations; OpenCode owns the actual sessions and forms.
 Stow reinforcement is a recorded operator assertion with independent evidence, not a side effect of reading memory.
 A completed sweep curates every registered scope under the one fleet budget and records the per-project cascade that a later worker prompt carries.
 An exact task ID doubles as its reserved native session ID.

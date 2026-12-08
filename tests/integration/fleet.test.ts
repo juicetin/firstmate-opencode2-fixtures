@@ -200,12 +200,26 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     const queued = await call("fleet_intake", {
       ...plan, slug: "queued", project: "release", dependencies: [scout.id], intent: "Inspect the recovered fixture file.",
     });
+    await call("fleet_captain_complete", { origin: scout.id, none: true });
     const waiting = await call("fleet_dispatch", { id: queued.id });
     assert.equal(waiting.reason, "Project capacity", JSON.stringify(waiting));
     const page = await call("fleet_status", { limit: 1 });
     assert.ok(page.next, JSON.stringify(page));
     const next = await call("fleet_status", { limit: 2, cursor: page.next });
     assert.equal((next.tasks as { id: string }[]).length, 2, JSON.stringify(next));
+    const captainOrigin = await call("fleet_intake", {
+      ...plan, slug: "captain-origin", project: "release", intent: "Review the captain gate.",
+    });
+    const captainGate = await call("fleet_intake", {
+      ...plan, slug: "captain-gate", project: "release", intent: "Wait for the captain's release decision.",
+    });
+    const held = await call("fleet_captain_hold", {
+      id: captainGate.id, reason: "Should the fixture release proceed? A: yes. B: no.", origin: captainOrigin.id,
+    });
+    assert.equal(held.active, true);
+    assert.match(String((await call("fleet_dispatch", { id: captainGate.id })).failure), /captain-held/);
+    const heldStatus = await call("fleet_status", { id: captainGate.id });
+    assert.equal((heldStatus.captain as { reason: string }).reason, "Should the fixture release proceed? A: yes. B: no.");
     const landing = await call("fleet_land", { id: ship.id, head: ready.head });
     assert.equal(landing.state, "pending", JSON.stringify(landing));
     assert.notEqual(lab.gitAt(release, "rev-parse", "HEAD"), ready.head);
@@ -220,6 +234,42 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     assert.equal((await client.session.get({ sessionID: String(scout.id) })).projectID, scoutSession.projectID);
     const restored = await call("fleet_ahoy");
     assert.ok((restored.open as { id: string }[]).some(({ id }) => id === landing.id));
+    const restoredCaptain = await call("fleet_captain_status");
+    const restoredCall = (restoredCaptain.calls as { id: string; reason: string; active: boolean }[])
+      .find(({ id }) => id === captainGate.id);
+    assert.ok(restoredCall, "the captain hold survives a service restart");
+    assert.equal(restoredCall.active, true);
+    assert.equal(restoredCall.reason, "Should the fixture release proceed? A: yes. B: no.");
+    const attested = await call("fleet_captain_complete", { origin: captainOrigin.id, taskIDs: [captainGate.id] });
+    assert.deepEqual((attested.entries as { id: string }[]).map(({ id }) => id), [captainGate.id]);
+    assert.equal((await call("fleet_captain_verify", { origin: captainOrigin.id })).ok, true);
+    const answerWords = "A: yes, after the restart check.";
+    await call("fleet_captain_answer", { id: captainGate.id, text: answerWords, source: "captain chat" });
+    const answered = await call("fleet_captain_status");
+    assert.equal((answered.calls as { id: string }[]).some(({ id }) => id === captainGate.id), false);
+    const outcome = (answered.outcomes as { id: string; answer?: string; mode: string }[])
+      .find(({ id }) => id === captainGate.id);
+    assert.equal(outcome?.answer, answerWords, "the exact answer survives restart");
+    assert.equal(outcome?.mode, "answered");
+    assert.equal((await call("fleet_captain_verify", { origin: captainOrigin.id })).ok, true);
+    await call("fleet_captain_complete", { origin: captainOrigin.id, none: true });
+    const empty = await call("fleet_captain_verify", { origin: captainOrigin.id });
+    assert.equal(empty.ok, true);
+    assert.equal(empty.empty, true);
+    await server.stop();
+    server = await lab.start(environment, neutral);
+    client = server.client;
+    const persisted = await call("fleet_captain_status");
+    assert.equal((persisted.calls as { id: string }[]).some(({ id }) => id === captainGate.id), false);
+    const persistedOutcome = (persisted.outcomes as { id: string; answer?: string }[])
+      .find(({ id }) => id === captainGate.id);
+    assert.equal(persistedOutcome?.answer, answerWords, "the exact answer is durable across restart");
+    const persistedVerification = await call("fleet_captain_verify", { origin: captainOrigin.id });
+    assert.equal(persistedVerification.ok, true);
+    assert.equal(persistedVerification.empty, true, "the completion attestation is durable across restart");
+    const persistedDetail = await call("fleet_status", { id: captainGate.id });
+    assert.equal((persistedDetail.captain as { resolutions: { text: string }[] }).resolutions[0]?.text, answerWords);
+    await call("fleet_captain_complete", { origin: scout.id, none: true });
     const promoted = await approve(await call("fleet_promote", {
       scout: scout.id, slug: "from-report", intent: "FIRSTMATE_FLEET_SHIP: implement the report's recommendation.", authority: "Operator authorized promotion.",
     }));
