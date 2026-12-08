@@ -7,9 +7,10 @@ Live adoption belongs to the later cutover tasks.
 
 ## Release manifests
 
-`release/v0.1.0.json` and `release/v0.2.0.json` are deterministic schema-versioned manifests for the existing tags.
+`release/v0.1.0.json`, `release/v0.2.0.json`, and `release/v0.3.0.json` are deterministic schema-versioned manifests for the existing tags.
 A manifest records the package name, release version, tag, full commit, full tree, commit-level changelog, and SHA-256 hashes and byte lengths of the source and runtime archives.
 It has no timestamp, so the same tag and artifacts produce the same bytes.
+The `v0.1.0` and `v0.2.0` manifests are historical acceptance evidence and must not be re-tagged, overwritten, or regenerated in place.
 
 Build the artifacts into an empty directory, create the manifest, and verify both before any swap:
 
@@ -64,6 +65,23 @@ This is the `v0.2.0` manifest example:
 }
 ```
 
+## Version 0.3.0
+
+`0.3.0` is a new minor release, not a re-tag of `0.2.0`.
+The merged candidate adds the B01 peer-signature fix and the Wave 1/Wave 2 feature set on top of the `0.2.0` package baseline, so the version advances the minor component while the `v0.2.0` tag, manifest, and acceptance evidence remain historical.
+The `v0.3.0` tag points at the commit that carries the `0.3.0` package version and the candidate code; the manifest is generated from that exact tag and committed separately.
+
+The candidate artifacts are built into an isolated directory outside the repository, then hashed and verified:
+
+```sh
+npm run release:pack -- --tag v0.3.0 --out-dir /isolated/artifacts/v0.3.0
+npm run release:manifest -- --tag v0.3.0 \
+  --artifact-dir /isolated/artifacts/v0.3.0 \
+  --out release/v0.3.0.json
+npm run release:verify -- --manifest release/v0.3.0.json \
+  --artifact-dir /isolated/artifacts/v0.3.0
+```
+
 ## Compatibility policy
 
 `src/domain/release.ts` owns the executable compatibility policy.
@@ -73,12 +91,15 @@ The current matrix is deliberately explicit:
 | --- | --- | --- | --- | --- | --- |
 | Upgrade | `0.1.0` | `0.2.0` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify. |
 | Rollback | `0.2.0` | `0.1.0` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify. |
+| Upgrade | `0.2.0` | `0.3.0` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify. |
+| Rollback | `0.3.0` | `0.2.0` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify. |
 | Any other pair | Any | Any | Any | Any | Refused. |
 | Same version | Any | Same | Any | Any | Refused because there is no adoption to perform. |
 | Unverified source or target | Any | Any | Any | Any | Refused. |
 
 The policy refuses unsupported future releases rather than assuming that a higher version is compatible.
-An upgrade from `0.2.0` to a future release needs a new explicit policy entry and evidence.
+The `0.2.0` to `0.3.0` entry is deliberate because the candidate is a new minor release with an exact tagged manifest and artifact set.
+An upgrade from `0.3.0` to a future release needs a new explicit policy entry and evidence.
 
 Check both directions before the rehearsal:
 
@@ -94,6 +115,18 @@ npm run release:check -- \
   --source-artifacts /isolated/artifacts/v0.2.0 \
   --target-manifest release/v0.1.0.json \
   --target-artifacts /isolated/artifacts/v0.1.0 \
+  --direction rollback --opencode 2.4.5 --node 24.15.0
+npm run release:check -- \
+  --source-manifest release/v0.2.0.json \
+  --source-artifacts /isolated/artifacts/v0.2.0 \
+  --target-manifest release/v0.3.0.json \
+  --target-artifacts /isolated/artifacts/v0.3.0 \
+  --direction upgrade --opencode 2.4.5 --node 24.15.0
+npm run release:check -- \
+  --source-manifest release/v0.3.0.json \
+  --source-artifacts /isolated/artifacts/v0.3.0 \
+  --target-manifest release/v0.2.0.json \
+  --target-artifacts /isolated/artifacts/v0.2.0 \
   --direction rollback --opencode 2.4.5 --node 24.15.0
 ```
 
@@ -112,13 +145,14 @@ FIRSTMATE_RELEASE_EVIDENCE=/isolated/evidence/acceptance.json npm run test:relea
 To rehearse the actual tagged revisions rather than the portable synthetic fixture, run:
 
 ```sh
-FIRSTMATE_UPGRADE_FROM=v0.1.0 FIRSTMATE_UPGRADE_TO=v0.2.0 \
-  FIRSTMATE_RELEASE_EVIDENCE=/isolated/evidence/acceptance-tagged.json \
+FIRSTMATE_UPGRADE_FROM=v0.2.0 FIRSTMATE_UPGRADE_TO=v0.3.0 \
+  FIRSTMATE_RELEASE_EVIDENCE=/isolated/evidence/acceptance-candidate.json \
   npm run test:release
 ```
 
 The evidence file includes both manifests, both compatibility receipts, every custody snapshot, and the upgrade and rollback mismatch lists.
 The test also writes the source and target manifests beside the evidence file, using the evidence filename as their prefix.
+The tagged `v0.1.0` to `v0.2.0` acceptance evidence is historical; it proves the prior release pair only and is not candidate proof for `v0.3.0`.
 
 ## Operator procedure
 
