@@ -31,12 +31,18 @@ export interface LandingReceipt {
 export interface ForgeReview {
   url: string;
   head: string;
+  /** Exact PR head and base identities read from the forge. */
+  headRepository?: string;
+  headBranch?: string;
+  base?: { repository: string; branch: string; sha: string };
   mergedHead?: string;
   draft: boolean;
   open: boolean;
   mergeable: boolean;
   state: string;
   checks: { name: string; result: string; producer?: number }[];
+  /** Exact checks required by classic protection or branch rules at the base branch. */
+  requiredChecks?: readonly { name: string; producer?: number }[];
   blockers: string[];
   changesRequested?: boolean;
 }

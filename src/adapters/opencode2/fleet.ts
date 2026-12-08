@@ -21,6 +21,14 @@ const mode = Schema.Literals(["local-only", "direct-PR", "no-mistakes"]);
 const posture = Schema.Literals(["attended", "quiet", "away"]);
 const model = Schema.Struct({ providerID: short, id: short, variant: Schema.optionalKey(short) });
 const memoryTier = Schema.Literals(["pinned", "aging", "perishable"]);
+const mergeOperation = Schema.Struct({
+  id: Schema.optionalKey(short), queueEntryID: Schema.optionalKey(short),
+});
+const mergeHandoffInput = Schema.Struct({
+  id: sessionID, kind: Schema.Literals(["merge-queue", "attended-waiver"]), head: short, prURL: short,
+  requiredCheck: Schema.optionalKey(short), captainInstruction: Schema.optionalKey(text),
+  scope: Schema.optionalKey(text), operation: Schema.optionalKey(mergeOperation),
+});
 const shipFields = {
   slug: short, intent: text, authority: text, issues: Schema.optionalKey(Schema.Array(short)),
   dependencies: Schema.optionalKey(Schema.Array(sessionID)),
@@ -56,6 +64,7 @@ const tools = [
   "fleet_interrupt", "fleet_recover_worker", "fleet_validate_release", "fleet_retire",
   "fleet_stow_sweep", "fleet_memory_import", "fleet_handoff", "fleet_feedback_ingest", "fleet_feedback_route",
   "fleet_stow_budget", "fleet_review_artifact", "fleet_feedback_import",
+  "fleet_merge_handoff", "fleet_merge_evidence_import", "fleet_merge_handoffs",
   "fleet_upgrade_drain", "fleet_upgrade_resume",
 ];
 const readActions = ["read", "grep", "glob"];
@@ -399,6 +408,15 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
       Schema.Struct({ path: short, project: Schema.optionalKey(short) }), (id, args) => fleet.importMemory(id, args.path, args.project));
     add("fleet_handoff", "Open a native form for the operator to review a settled report and give feedback.",
       Schema.Struct({ id: sessionID }), (id, args) => fleet.handoff(id, args.id));
+    add("fleet_merge_handoff",
+      "Emit an exact T09 merge-queue or attended named-check-waiver hand-off; it never submits the queue or waives a check.",
+      mergeHandoffInput, (id, args) => fleet.mergeHandoff(id, args.id, args));
+    add("fleet_merge_evidence_import",
+      "Import T09 evidence for the exact task, hand-off, pull request, base, head, and authority; it grants no merge authority.",
+      Schema.Struct({ id: sessionID, evidence: Schema.Unknown }),
+      (id, args) => fleet.importMergeEvidence(id, args.id, args.evidence));
+    add("fleet_merge_handoffs", "Read a task's emitted merge hand-offs and imported T09 evidence.",
+      Schema.Struct({ id: sessionID }), (id, args) => fleet.mergeHandoffs(id, args.id));
     add("fleet_review_artifact", "Request approval to write an annotatable standalone HTML review artifact for a settled report.",
       Schema.Struct({ id: sessionID, directory: short }), (id, args) => fleet.reviewArtifact(id, args.id, args.directory));
     add("fleet_feedback_import", "Import annotation JSON exported by a Firstmate review artifact as feedback evidence.",

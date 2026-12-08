@@ -75,7 +75,9 @@ Use the task detail in `fleet_status` to inspect its branch, exact HEAD, worktre
   GitHub rule and check reads require repository permissions; unreadable rules, omitted required checks, drafts, conflicts, and merge queues refuse automatic submission.
   GitHub reports a private repository on a plan without branch rules as a 403; this adapter treats only that specific product boundary as proof that no merge-queue rule exists.
   OpenCode supplies no authenticated forge-webhook identity or delivery stream, and a merge-queue entry can complete after the authority that requested it.
-  Those boundaries, and attended `--allow-red`/`--allow-missing` waivers with an administrator bypass, stay with the existing `fm-pr-merge.sh` operator path rather than being simulated here.
+  Those boundaries, and attended `--allow-red`/`--allow-missing` waivers with an administrator bypass, stay outside OC2.
+  Until the main-firstmate T09 break-glass tool ships, they remain with the existing `fm-pr-merge.sh` operator path rather than being simulated here.
+  OC2 exposes only the hand-off and evidence contract below; see [Merge queue and attended waiver hand-offs](#merge-queue-and-attended-waiver-hand-offs).
 - **No-mistakes:** Use `fleet_validate` to approve a pipeline start for the reviewed head.
   The external `no-mistakes` installation must already be initialized for the project and run its own validation workers.
   Review each held gate and use `fleet_validate_answer` to propose its exact approval or fix selection.
@@ -101,6 +103,45 @@ A failed, timed-out or oversized validation run is named in that form and retain
 While a reviewer has requested changes, standing and away authority cannot land; an attended form states it.
 It grants neither publication nor validation decisions and never bypasses GitHub rules.
 If a GitHub integration or required policy is outside the [inventory](parity.md), keep delivery under the existing operator path.
+
+### Merge queue and attended waiver hand-offs
+
+OC2 refuses automatic landing whenever a `merge_queue` rule exists and has no operation that waives a red or missing required check.
+It never submits a merge queue entry, passes `--allow-red`/`--allow-missing`, or uses an administrator bypass.
+The T08 contract is the boundary; the attended T09 break-glass command is a separate main-firstmate-owned deliverable, not an OC2 background operation.
+
+Use `fleet_merge_handoff` only after `fleet_publish` and `fleet_forge` show the exact published pull request:
+
+- `kind: "merge-queue"` requires the queue rule to be the only remaining review blocker.
+  The hand-off records the full PR URL and `owner/repo`, exact base branch and base SHA, exact head repository/branch/SHA, merge method, the task's recorded authority, any known operation identity, and the emission timestamp.
+- `kind: "attended-waiver"` requires the exact required check name, the current captain instruction, and the instruction's scope.
+  OC2 re-reads GitHub and refuses unless that check is required by the base branch and is red or missing at the exact head; other blockers must be resolved first.
+  A queue rule also refuses this kind so one hand-off cannot combine two different attended operations.
+
+The tool returns a deterministic `serialized` JSON document with an `mho_…` id and a hash binding.
+The normative field shapes are `MergeHandoff` and `MergeHandoffEvidence` in `src/domain/merge-handoff.ts`; `createMergeHandoffEvidence` is the reference evidence builder.
+Canonical JSON sorts object keys recursively, preserves array order, and omits unset optional fields.
+The hand-off `id` is `mho_` plus the first 32 hex characters of SHA-256 over the canonical hand-off without `id` or `createdAt`; the evidence `handoffHash` is SHA-256 over the complete canonical hand-off.
+Save the hand-off JSON as the T09 input.
+The expected T09 interface is:
+
+```sh
+fm-breakglass-merge queue --handoff handoff.json --evidence evidence.json
+fm-breakglass-merge waive --handoff handoff.json --evidence evidence.json
+```
+
+T09 must run attended, re-read the PR, verify every hand-off field including base/head SHAs and merge method, retain the away-record, captain-hold, and head-binding guards, and require the captain words to name the check and scope for a waiver.
+It must not run from the legacy watcher or turn a hand-off into standing authority.
+For a queue operation it records the queue entry/operation identity; for a waiver it records the attended operation.
+Its evidence JSON carries the hand-off id and hash, task id, exact PR/base/head, merge method, authority, result outcome, timestamps, any merge commit, and audit detail.
+
+Import that result with `fleet_merge_evidence_import` and the exact task id.
+OC2 rejects evidence for another task, hand-off, PR, base, head, authority, or required check, and stores the accepted result under that task.
+`fleet_merge_handoffs` and `fleet_status` show the hand-off and imported evidence after a restart.
+
+Imported evidence is audit material only.
+It does not create a decision, receipt, queue submission, waiver, or landing authority, and success for one head can never authorize another head.
+After T09 completes, use `fleet_forge` to observe the actual GitHub state; normal `fleet_land` still needs that independent confirmation and its existing guards before cleanup.
 
 For GitHub projects, dispatch and confirmed landing fast-forward the local base from `origin`; a diverged or dirty base refuses.
 Workers keep the base recorded when they started, so a sibling whose base has since moved needs retirement and a new task.

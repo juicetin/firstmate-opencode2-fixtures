@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { OpenCode2Runtime } from "../../src/adapters/opencode2/runtime.ts";
 import { Fleet } from "../../src/domain/fleet.ts";
 import type { PipelineRun, Project, Records, Task, TaskInput } from "../../src/domain/fleet-records.ts";
 import { noteCost } from "../../src/domain/memory.ts";
+import { createMergeHandoffEvidence, MERGE_QUEUE_BLOCKER } from "../../src/domain/merge-handoff.ts";
 import type { WorkerRecord } from "../../src/domain/record.ts";
 import { Serial } from "../../src/domain/serial.ts";
 import { Workers } from "../../src/domain/workers.ts";
@@ -13,6 +15,17 @@ import { ReviewMismatchError } from "../../src/ports/workspace-provider.ts";
 import type { ForgeReview, LandingReceipt, WorkspaceProvider, WorkspaceState } from "../../src/ports/workspace-provider.ts";
 
 const parentID = "ses_liaison";
+
+type TaskDetail = {
+  status: string;
+  landedHead?: string;
+  mergeHandoffs: { id: string }[];
+  mergeEvidence: { evidence: { handoffHash: string; result: { outcome: string } } }[];
+};
+
+async function taskDetail(fleet: Fleet, id: string) {
+  return await fleet.status(parentID, id) as unknown as TaskDetail;
+}
 
 function harness(policy: Partial<Project> = {}, memory: { budget?: number; passHorizon?: boolean } = {}) {
   const data = new Map<string, unknown>();
@@ -78,7 +91,7 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
   };
   const workspaces: WorkspaceProvider = {
     async defaultBranch() { return "main"; },
-    async baseHead() { return "base"; },
+    async baseHead() { return "a".repeat(40); },
     async create(slug, branch, head) {
       const tree = { directory: `/trees/${slug}`, branch, head, clean: true, changedFiles: [], commitCount: 0, commits: [], descendsFromBase: true };
       trees.set(tree.directory, tree);
@@ -108,27 +121,33 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
   };
   const serial = new Serial();
   const answers = new Map<string, "approve" | "decline" | { feedback: string }>();
-  const fleet: Fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, {
+  let fleet: Fleet;
+  const platform = {
     async lineage() { return project.lineage; },
     async project() { return project; },
     async clone() {},
-    async form(decision) { return answers.get(decision.id) ?? "pending"; },
+    async form(decision: { id: string }) { return answers.get(decision.id) ?? "pending"; },
     workers: () => new Workers({ projectID: project.projectID, repoRoot: project.root }, runtime, workspaces, store, serial, fleet),
     async pipeline() { return state.run!; },
     async latestRun() { return state.run; },
     async drivePipeline() { throw new Error("no-mistakes is not initialized"); },
-    async readMemory(path) { return state.files.get(path)!; },
-    async writeArtifact(directory, name, content) {
+    async readMemory(path: string) { return state.files.get(path)!; },
+    async writeArtifact(directory: string, name: string, content: string) {
       const path = `${directory}/${name}`;
       state.artifacts.set(path, content);
       return path;
     },
-    async readAnnotations(path) { return JSON.parse(state.files.get(path)!); },
-    async supervision(active) {
+    async readAnnotations(path: string) { return JSON.parse(state.files.get(path)!); },
+    async supervision(active: boolean) {
       if (state.unschedulable) throw new Error("automation unavailable");
       state.scheduled = active;
     },
-  }, memory);
+  };
+  fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory);
+  const restart = () => {
+    fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory);
+    return fleet;
+  };
   const approve = async (proposal: unknown) => {
     const { id } = proposal as { id: string };
     answers.set(id, "approve");
@@ -140,7 +159,8 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
   const settle = async (id: string, change: Partial<SessionState> = {}, commits = 1) => {
     const child = sessions.get(id)!;
     Object.assign(child, { outcome: "succeeded", turnID: `turn-${id}`, idleAt: Date.now() + 1, ...change });
-    Object.assign(trees.get(child.directory)!, commits ? { head: `head-${child.turnID}`, commitCount: commits } : {});
+    Object.assign(trees.get(child.directory)!, commits
+      ? { head: createHash("sha1").update(child.turnID ?? "").digest("hex"), commitCount: commits } : {});
     await fleet.event({ sessionID: id, id: "idle" });
     return rows.get(id)!;
   };
@@ -155,7 +175,10 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
     answers.set(id, reply);
     return (await fleet.decision(parentID, id))!;
   };
-  return { fleet, data, rows, sessions, trees, inbox, preserved, state, approve, answer, intake, settle, start, notices };
+  return {
+    get fleet() { return fleet; }, restart, data, rows, sessions, trees, inbox, preserved, state,
+    approve, answer, intake, settle, start, notices,
+  };
 }
 
 test("standing yolo lands only with a passing declared command at the exact head or a successful check", async () => {
@@ -656,4 +679,158 @@ test("an annotatable review artifact exports feedback that routes to the exact w
   assert.equal(delivered.length, 1);
   lab.state.files.set("/wrong.json", JSON.stringify({ taskID: "ses_other", artifact, annotations: [] }));
   await assert.rejects(lab.fleet.importAnnotations(parentID, id, "/wrong.json"), /does not belong/);
+});
+
+test("a merge-queue hand-off binds the exact PR and head, imports evidence, and grants no landing authority", async () => {
+  const lab = harness({
+    mode: "direct-PR", forge: "github", origin: "https://github.com/a/b.git", mergeMethod: "squash",
+  });
+  const id = await lab.start();
+  const head = (await lab.settle(id)).completion!.workspace.head;
+  await lab.approve(await lab.fleet.publish(parentID, id, head));
+  const url = "https://github.com/a/b/pull/1";
+  lab.state.review = {
+    url, head, draft: false, open: true, mergeable: true, state: "clean",
+    checks: [{ name: "ci", result: "success", producer: 42 }],
+    requiredChecks: [{ name: "ci", producer: 42 }],
+    blockers: [MERGE_QUEUE_BLOCKER],
+  };
+  const decisions = () => [...lab.data.keys()].filter((key) => key.startsWith("decisions/")).length;
+  const before = decisions();
+  const emitted = await lab.fleet.mergeHandoff(parentID, id, { kind: "merge-queue", head, prURL: url });
+  assert.equal(emitted.handoff.taskID, id);
+  assert.deepEqual(emitted.handoff.base, { branch: "main", sha: "a".repeat(40) });
+  assert.deepEqual(emitted.handoff.head, { repository: "a/b", branch: lab.rows.get(id)!.branch, sha: head });
+  assert.equal(emitted.handoff.mergeMethod, "squash");
+  assert.equal(emitted.handoff.authority.task, "Operator.");
+  assert.equal(emitted.handoff.requiredCheck, undefined);
+  assert.equal(decisions(), before, "emitting a hand-off creates no decision or authority");
+  assert.deepEqual(await lab.fleet.mergeHandoff(parentID, id, { kind: "merge-queue", head, prURL: url }),
+    { ...emitted, replay: true }, "re-emitting the same hand-off is deterministic");
+
+  const evidence = createMergeHandoffEvidence(emitted.handoff, {
+    outcome: "queued", at: Date.now(), detail: "Attended fixture queue submission.",
+  }, { id: "queue-op-1", queueEntryID: "entry-1" });
+  const imported = await lab.fleet.importMergeEvidence(parentID, id, evidence);
+  assert.equal(imported.authority, "none");
+  assert.equal(imported.evidence.evidence.handoffID, emitted.handoff.id);
+  assert.equal(imported.evidence.evidence.operation?.queueEntryID, "entry-1");
+  assert.equal(decisions(), before, "imported evidence creates no decision or standing authority");
+  assert.equal((await lab.fleet.importMergeEvidence(parentID, id, evidence)).replay, true);
+  await assert.rejects(lab.fleet.land(parentID, id, head), /Merge queue/, "imported success does not land the head");
+
+  const status = await taskDetail(lab.fleet, id);
+  assert.equal(status.status, "review");
+  assert.equal(status.landedHead, undefined);
+  assert.equal(status.mergeHandoffs.length, 1);
+  assert.equal(status.mergeEvidence.length, 1);
+
+  const restarted = lab.restart();
+  const persisted = await restarted.mergeHandoffs(parentID, id);
+  assert.equal(persisted.handoffs[0]!.id, emitted.handoff.id);
+  assert.equal(persisted.evidence[0]!.evidence.handoffHash, evidence.handoffHash);
+  assert.equal((await taskDetail(restarted, id)).mergeEvidence.length, 1);
+  const completed = createMergeHandoffEvidence(emitted.handoff, {
+    outcome: "merged", at: Date.now() + 1, mergeCommitSha: "c".repeat(40),
+    detail: "The queue entry completed after the OC2 operation.",
+  }, { id: "queue-op-1", queueEntryID: "entry-1" });
+  await restarted.importMergeEvidence(parentID, id, completed);
+  const settled = await restarted.mergeHandoffs(parentID, id);
+  assert.deepEqual(settled.evidence.map(({ evidence }) => evidence.result.outcome).sort(), ["merged", "queued"]);
+  await assert.rejects(restarted.land(parentID, id, head), /Merge queue/, "restart does not turn evidence into authority");
+  await assert.rejects(restarted.importMergeEvidence(parentID, id, {
+    ...evidence, head: { ...evidence.head, sha: "f".repeat(40) },
+  }), /handoff|head/);
+});
+
+test("an attended-waiver hand-off refuses to waive a red or missing required check", async () => {
+  for (const state of ["red", "missing"] as const) {
+    const lab = harness({
+      mode: "direct-PR", forge: "github", origin: "https://github.com/a/b.git", mergeMethod: "squash",
+    });
+    const id = await lab.start();
+    const head = (await lab.settle(id)).completion!.workspace.head;
+    await lab.approve(await lab.fleet.publish(parentID, id, head));
+    const url = "https://github.com/a/b/pull/1";
+    lab.state.review = {
+      url, head, draft: false, open: true, mergeable: true, state: "blocked",
+      checks: state === "red" ? [{ name: "ci", result: "failure", producer: 42 }] : [],
+      requiredChecks: [{ name: "ci", producer: 42 }],
+      blockers: [
+        "GitHub state: open, ready, blocked.",
+        state === "red" ? "ci: failure" : "Required check missing at this head: ci",
+      ],
+    };
+    const request = {
+      kind: "attended-waiver" as const, head, prURL: url, requiredCheck: "ci",
+      captainInstruction: `Waive ci only for ${url} at ${head}.`,
+      scope: `one attended waiver of ci on ${url} at ${head}`,
+    };
+    await assert.rejects(lab.fleet.mergeHandoff(parentID, id, {
+      ...request, captainInstruction: undefined,
+    }), /captain instruction/);
+    await assert.rejects(lab.fleet.mergeHandoff(parentID, id, {
+      ...request, requiredCheck: "unrelated",
+    }), /required by the base branch|cannot be waived/);
+    const decisions = () => [...lab.data.keys()].filter((key) => key.startsWith("decisions/")).length;
+    const before = decisions();
+    const emitted = await lab.fleet.mergeHandoff(parentID, id, request);
+    assert.equal(emitted.handoff.requiredCheck, "ci");
+    assert.equal(emitted.handoff.authority.captainInstruction, request.captainInstruction);
+    assert.equal(emitted.handoff.authority.scope, request.scope);
+    assert.equal(decisions(), before, "the hand-off is not a waiver decision");
+
+    const evidence = createMergeHandoffEvidence(emitted.handoff, {
+      outcome: "waived", at: Date.now(), detail: "Attended fixture waiver of the named check.",
+    }, { id: `waiver-${state}` });
+    await lab.fleet.importMergeEvidence(parentID, id, evidence);
+    assert.equal(decisions(), before, "imported waiver evidence creates no standing authority");
+    await assert.rejects(lab.fleet.land(parentID, id, head),
+      state === "red" ? /ci: failure/ : /Required check missing at this head: ci/,
+      "OC2 still refuses the red or missing required check after importing T09 evidence");
+    const status = await taskDetail(lab.fleet, id);
+    assert.equal(status.status, "review");
+    assert.equal(status.landedHead, undefined);
+    assert.equal(status.mergeEvidence[0]?.evidence.result.outcome, "waived");
+    lab.state.review = {
+      url, head, draft: false, open: true, mergeable: true, state: "clean",
+      checks: [{ name: "ci", result: "success", producer: 42 }],
+      requiredChecks: [{ name: "ci", producer: 42 }], blockers: [],
+    };
+    await assert.rejects(lab.fleet.mergeHandoff(parentID, id, request), /green/);
+  }
+});
+
+test("a merge-queue hand-off refuses a queue-rule read with other blockers or a mismatched head", async () => {
+  const lab = harness({
+    mode: "direct-PR", forge: "github", origin: "https://github.com/a/b.git", mergeMethod: "squash",
+  });
+  const id = await lab.start();
+  const head = (await lab.settle(id)).completion!.workspace.head;
+  await lab.approve(await lab.fleet.publish(parentID, id, head));
+  const url = "https://github.com/a/b/pull/1";
+  lab.state.review = {
+    url, head, draft: false, open: true, mergeable: true, state: "clean",
+    checks: [{ name: "ci", result: "failure" }],
+    requiredChecks: [{ name: "ci" }],
+    blockers: [MERGE_QUEUE_BLOCKER, "ci: failure"],
+  };
+  await assert.rejects(lab.fleet.mergeHandoff(parentID, id, { kind: "merge-queue", head, prURL: url }),
+    /non-queue review blockers/);
+  await assert.rejects(lab.fleet.mergeHandoff(parentID, id, {
+    kind: "merge-queue", head: "f".repeat(40), prURL: url,
+  }), /exact published pull request and reviewed head/);
+  await assert.rejects(lab.fleet.mergeHandoff(parentID, id, {
+    kind: "merge-queue", head, prURL: "https://github.com/a/b/pull/999",
+  }), /exact published pull request and reviewed head/);
+  lab.state.review = {
+    url, head, draft: false, open: true, mergeable: true, state: "clean",
+    checks: [{ name: "ci", result: "success" }], requiredChecks: [{ name: "ci" }], blockers: [MERGE_QUEUE_BLOCKER],
+  };
+  await assert.rejects(lab.fleet.mergeHandoff(parentID, id, {
+    kind: "merge-queue", head, prURL: url, captainInstruction: "words", scope: "scope",
+  }), /task authority only/);
+  lab.state.review = { ...lab.state.review, blockers: [] };
+  await assert.rejects(lab.fleet.mergeHandoff(parentID, id, { kind: "merge-queue", head, prURL: url }),
+    /does not report a merge_queue rule/);
 });

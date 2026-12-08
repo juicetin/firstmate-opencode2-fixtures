@@ -1,5 +1,6 @@
 import { decode } from "@toon-format/toon";
 import { Schema } from "effect";
+import { MERGE_QUEUE_BLOCKER } from "../../domain/merge-handoff.ts";
 import { ReviewMismatchError } from "../../ports/workspace-provider.ts";
 import type { ForgeReview, LandingPlan, LandingReceipt } from "../../ports/workspace-provider.ts";
 import { command, git } from "./git.ts";
@@ -236,6 +237,10 @@ export async function readReview(root: string, plan: LandingPlan, expectedOrigin
   const { pull, path, repo } = await pullDetail(root, plan, expectedOrigin);
   const result: ForgeReview = {
     url: pull.html_url, head: pull.head.sha,
+    headRepository: pull.head.repo.full_name.toLowerCase(), headBranch: pull.head.ref,
+    base: {
+      repository: pull.base.repo.full_name.toLowerCase(), branch: pull.base.ref, sha: pull.base.sha,
+    },
     mergedHead: pull.merged && /^[a-f0-9]{40}$/.test(pull.merge_commit_sha ?? "") ? pull.merge_commit_sha! : undefined,
     draft: pull.draft, open: pull.state === "open", mergeable: pull.mergeable === true, state: pull.mergeable_state,
     checks: [], blockers: [],
@@ -279,8 +284,9 @@ export async function readReview(root: string, plan: LandingPlan, expectedOrigin
       if (!rule.parameters?.required_status_checks) throw new Error("Required status rule did not return its check names.");
       contexts.push(...rule.parameters.required_status_checks.map(({ context, integration_id }) => ({ context, app_id: integration_id })));
     }
-    if (rule.type === "merge_queue") result.blockers.push("Merge queue requires handling on GitHub.");
+    if (rule.type === "merge_queue") result.blockers.push(MERGE_QUEUE_BLOCKER);
   }
+  result.requiredChecks = contexts.map(({ context, app_id }) => ({ name: context, producer: app_id ?? undefined }));
   for (const check of result.checks) {
     if (!good.has(check.result)) result.blockers.push(`${check.name}: ${check.result}`);
   }

@@ -10,6 +10,14 @@ import { artifactID, renderReviewArtifact, validateAnnotationFile } from "../rev
 import { budgetReport, curateMemory, memoryContext, normalizeNote, noteCost } from "./memory.ts";
 import type { ArchivedMemory, MemoryEvidence, MemoryNote, MemoryScope, MemoryTier } from "./memory.ts";
 import type { ValidationResult } from "../ports/workspace-provider.ts";
+import {
+  assertEvidenceMatches, canonicalMergeHandoff, canonicalMergeHandoffEvidence, createMergeHandoff,
+  MERGE_QUEUE_BLOCKER, parseMergeHandoff, parseMergeHandoffEvidence, requiredCheckState,
+  repositoryFromGitHubOrigin,
+} from "./merge-handoff.ts";
+import type {
+  ImportedMergeEvidence, MergeHandoff, MergeHandoffRequest, MergeOutcome,
+} from "./merge-handoff.ts";
 import type { WorkerRecord } from "./record.ts";
 import type { Serial } from "./serial.ts";
 import type { Workers } from "./workers.ts";
@@ -540,12 +548,18 @@ export class Fleet {
 
   async status(parentID: string, id?: string, limit = 30, cursor?: string) {
     await this.requireLiaison(parentID);
-    if (id) return {
-      ...this.taskView(await this.task(id), await this.workers.get(id), true),
-      pipeline: await this.records.get<PipelineRun>(`pipeline/${id}`),
-      validationDrive: await this.records.get<Validation>(validationKey(id)),
-      feedback: await this.records.list(`feedback/${id}/`),
-    };
+    if (id) {
+      const task = await this.task(id);
+      const [worker, pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence] = await Promise.all([
+        this.workers.get(id), this.records.get<PipelineRun>(`pipeline/${id}`),
+        this.records.get<Validation>(validationKey(id)), this.records.list(`feedback/${id}/`),
+        this.records.list<MergeHandoff>(`merge-handoffs/${id}/`),
+        this.records.list<ImportedMergeEvidence>(`merge-evidence/${id}/`),
+      ]);
+      return {
+        ...this.taskView(task, worker, true), pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence,
+      };
+    }
     if (cursor && !/^ses_[a-f0-9]{32}$/.test(cursor)) throw new Error("Supply a cursor from the preceding fleet page.");
     const count = Math.min(100, Math.max(1, limit));
     const [tasks, projects, posture] = await Promise.all([
@@ -705,6 +719,152 @@ export class Fleet {
     const turnID = task.report?.turnID ?? completion?.turnID;
     if (!report || !turnID) throw new Error("There is no settled report to hand off for review.");
     return this.request(parentID, { kind: "review", taskID: id, turnID, report });
+  }
+
+  /**
+   * Emit the exact attended hand-off consumed by the main-firstmate T09 tool.
+   * This records intent only. It never submits a queue entry, waives a check,
+   * or creates landing authority.
+   */
+  async mergeHandoff(parentID: string, id: string, request: MergeHandoffRequest) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    const task = await this.task(id);
+    if (task.kind !== "ship") throw new Error("Only a ship task can emit a merge hand-off.");
+    const project = await this.project(task.project, true);
+    if (project.forge !== "github" || !project.origin) throw new Error("Merge hand-offs require an authorized GitHub project.");
+    const worker = await this.workers.get(id);
+    const publication = worker?.publication;
+    const receipt = publication?.receipt;
+    if (!worker || worker.status !== "review" || !publication || !receipt?.prURL) {
+      throw new Error("Publish and review the exact pull request before emitting a merge hand-off.");
+    }
+    if (request.prURL !== receipt.prURL || request.head !== receipt.head ||
+      worker.completion?.workspace.head !== receipt.head) {
+      throw new Error("The hand-off must name the exact published pull request and reviewed head.");
+    }
+    const number = /\/pull\/([1-9]\d*)$/.exec(receipt.prURL)?.[1];
+    if (!number) throw new Error("The recorded pull request URL is malformed.");
+    const originRepository = repositoryFromGitHubOrigin(project.origin);
+    const mergeMethod = project.mergeMethod ?? "squash";
+    const review = await this.platform.workers(project).review(parentID, id, mergeMethod);
+    if (review.url !== receipt.prURL || review.head !== receipt.head) {
+      throw new Error("The live pull request no longer matches the recorded publication.");
+    }
+    const repository = review.base?.repository ?? originRepository;
+    if (repository !== originRepository) throw new Error("The pull request base repository is not the authorized project.");
+    const base = review.base ?? {
+      repository, branch: publication.plan.baseBranch, sha: publication.plan.baseHead,
+    };
+    if (base.branch !== publication.plan.baseBranch) {
+      throw new Error("The pull request base branch changed after publication.");
+    }
+    const headRepository = review.headRepository ?? repository;
+    const headBranch = review.headBranch ?? publication.plan.branch;
+    if (review.mergedHead) throw new Error("The pull request is already merged; no hand-off is needed.");
+    // GitHub reports a protected PR whose checks are not yet satisfied as
+    // "blocked" (or "unstable"). That is the state an attended operation must
+    // address; draft, conflict, and other state blockers remain non-waivable.
+    const checkStateBlocker = review.open && !review.draft && review.mergeable &&
+      (review.state === "blocked" || review.state === "unstable")
+      ? `GitHub state: open, ready, ${review.state}.` : undefined;
+    if (review.blockers.includes(MERGE_QUEUE_BLOCKER) && request.kind === "attended-waiver") {
+      throw new Error("A merge queue rule also blocks this pull request; use a merge-queue hand-off.");
+    }
+    let requiredCheck: string | undefined;
+    if (request.kind === "merge-queue") {
+      if (!review.blockers.includes(MERGE_QUEUE_BLOCKER)) {
+        throw new Error("GitHub does not report a merge_queue rule; use the normal reviewed landing path.");
+      }
+      const other = review.blockers.filter((blocker) =>
+        blocker !== MERGE_QUEUE_BLOCKER && blocker !== checkStateBlocker);
+      if (other.length) throw new Error(`Resolve non-queue review blockers before a hand-off: ${other.join("; ")}`);
+    } else {
+      requiredCheck = request.requiredCheck?.trim();
+      if (!requiredCheck) throw new Error("An attended-waiver hand-off must name its required check.");
+      if (!request.captainInstruction?.trim() || !request.scope?.trim()) {
+        throw new Error("An attended-waiver hand-off requires the current captain instruction and its exact scope.");
+      }
+      const state = requiredCheckState(review, requiredCheck);
+      if (state === "not-required") throw new Error("Only a check required by the base branch can be waived.");
+      if (state === "green") throw new Error("The required check is green at this head; no waiver is needed.");
+      const allowed = new Set([`Required check missing at this head: ${requiredCheck}`]);
+      for (const check of review.checks) {
+        if (check.name === requiredCheck && !["success", "neutral", "skipped"].includes(check.result)) {
+          allowed.add(`${check.name}: ${check.result}`);
+        }
+      }
+      const other = review.blockers.filter((blocker) => !allowed.has(blocker) && blocker !== checkStateBlocker);
+      if (other.length) {
+        throw new Error(`An attended waiver covers only the named check; resolve other blockers first: ${other.join("; ")}`);
+      }
+    }
+    const handoff = createMergeHandoff({
+      kind: request.kind,
+      taskID: task.id,
+      project: task.project,
+      repository,
+      pullRequest: { url: receipt.prURL, number: Number(number) },
+      base: { branch: base.branch, sha: base.sha },
+      head: { repository: headRepository, branch: headBranch, sha: receipt.head },
+      mergeMethod,
+      authority: {
+        task: task.authority,
+        captainInstruction: request.captainInstruction,
+        scope: request.scope,
+      },
+      requiredCheck,
+      operation: request.operation,
+      createdAt: Date.now(),
+    });
+    const key = `merge-handoffs/${task.id}/${handoff.id}`;
+    const prior = await this.records.get<MergeHandoff>(key);
+    if (prior) {
+      const saved = parseMergeHandoff(prior);
+      return { handoff: saved, serialized: canonicalMergeHandoff(saved), replay: true, authority: "none" as const };
+    }
+    await this.records.set(key, handoff);
+    return { handoff, serialized: canonicalMergeHandoff(handoff), replay: false, authority: "none" as const };
+  }
+
+  /**
+   * Import T09's result into the exact task and hand-off. This is audit
+   * evidence only: it does not create a decision, a receipt, or merge authority.
+   */
+  async importMergeEvidence(parentID: string, id: string, input: unknown) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    const task = await this.task(id);
+    const evidence = parseMergeHandoffEvidence(input);
+    if (evidence.taskID !== task.id) throw new Error("Evidence belongs to a different OC2 task.");
+    const saved = await this.records.get<MergeHandoff>(`merge-handoffs/${task.id}/${evidence.handoffID}`);
+    if (!saved) throw new Error("No matching merge hand-off was emitted for this task.");
+    const handoff = parseMergeHandoff(saved);
+    assertEvidenceMatches(handoff, evidence);
+    const outcomes: readonly MergeOutcome[] = handoff.kind === "merge-queue"
+      ? ["queued", "merged", "refused", "failed"] : ["waived", "merged", "refused", "failed"];
+    if (!outcomes.includes(evidence.result.outcome)) {
+      throw new Error(`The ${handoff.kind} hand-off cannot import a ${evidence.result.outcome} result.`);
+    }
+    // A queue entry can outlive the attended submission, so evidence is append-only:
+    // T09 may import a queued result first and the eventual merge result later.
+    const evidenceID = createHash("sha256").update(canonicalMergeHandoffEvidence(evidence)).digest("hex").slice(0, 32);
+    const key = `merge-evidence/${task.id}/${handoff.id}/${evidenceID}`;
+    const prior = await this.records.get<ImportedMergeEvidence>(key);
+    if (prior) return { task: task.id, handoff: handoff.id, evidence: prior, replay: true, authority: "none" as const };
+    const imported: ImportedMergeEvidence = { id: evidenceID, evidence, importedAt: Date.now() };
+    await this.records.set(key, imported);
+    return { task: task.id, handoff: handoff.id, evidence: imported, replay: false, authority: "none" as const };
+  }
+
+  async mergeHandoffs(parentID: string, id: string) {
+    await this.requireLiaison(parentID);
+    await this.task(id);
+    return {
+      task: id,
+      handoffs: await this.records.list<MergeHandoff>(`merge-handoffs/${id}/`),
+      evidence: await this.records.list<ImportedMergeEvidence>(`merge-evidence/${id}/`),
+    };
   }
 
   async sweep(parentID: string) {

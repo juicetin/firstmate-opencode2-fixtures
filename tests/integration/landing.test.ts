@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { mergePull, mergedPull, readComments, readReview } from "../../src/adapters/opencode2/github.ts";
+import { MERGE_QUEUE_BLOCKER } from "../../src/domain/merge-handoff.ts";
 import { ReviewMismatchError } from "../../src/ports/workspace-provider.ts";
 import { OpenCode2Worktrees } from "../../src/adapters/opencode2/worktrees.ts";
 import { fixture } from "./server.ts";
@@ -19,6 +20,7 @@ test("native fixture worktrees land ff, squash and PR without touching a real fo
   const env = {
     ...lab.env, GIT_CONFIG_COUNT: "0", GIT_CONFIG_GLOBAL: join(lab.root, ".gitconfig"),
     PATH: `${join(lab.root, "bin")}:${lab.env.PATH}`, FIXTURE_FORGE: join(lab.root, "pull.json"),
+    FIXTURE_RULES: join(lab.root, "merge-queue-rule"),
   };
   const restore = new Map(Object.keys(env).map((key) => [key, process.env[key]]));
   Object.assign(process.env, env);
@@ -84,7 +86,9 @@ if (args[1].startsWith("/repos/fixture/landing/pulls?")) {
 } else if (args[1].includes("/status?")) {
   print({sha: stored().head.sha, total_count: 0, statuses: []});
 } else if (args[1].startsWith("/repos/fixture/landing/rules/branches/")) {
-  print([{type: "required_status_checks", parameters: {required_status_checks: [{context: "validate", integration_id: 42}]}}]);
+  const rules = [{type: "required_status_checks", parameters: {required_status_checks: [{context: "validate", integration_id: 42}]}}];
+  if (fs.existsSync(process.env.FIXTURE_RULES)) rules.push({type: "merge_queue"});
+  print(rules);
 } else if (args[1].startsWith("/repos/fixture/landing/branches/")) {
   print({protected: true, protection: {required_status_checks: {contexts: [], checks: []}}});
 } else if (args[1] === "PUT" && args[2] === "/repos/fixture/landing/pulls/1/merge") {
@@ -152,6 +156,12 @@ if (args[1].startsWith("/repos/fixture/landing/pulls?")) {
       ]);
       await assert.rejects(readReview(lab.repo, { ...review, workerHead: baseHead }, origin), ReviewMismatchError);
       await writeFile(env.FIXTURE_FORGE, JSON.stringify({ ...published, reported: "success" }));
+      await writeFile(env.FIXTURE_RULES, "");
+      const queued = await readReview(lab.repo, review, origin);
+      assert.deepEqual(queued.requiredChecks, [{ name: "validate", producer: 42 }]);
+      assert.deepEqual(queued.blockers, [MERGE_QUEUE_BLOCKER]);
+      await assert.rejects(mergePull(lab.repo, review, origin), /Merge queue/);
+      await rm(env.FIXTURE_RULES);
       assert.deepEqual(await mergePull(lab.repo, review, origin), result);
       assert.deepEqual(await mergedPull(lab.repo, review, origin), result);
     } else {
