@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "package": "firstmate-opencode2",
+  "version": "0.3.0",
+  "tag": "v0.3.0",
+  "commit": "246905d5cc28e762f64d4bbb5b5ce075cc5a700b",
+  "tree": "7afd8f62f1391324b664e564164ce4b745a783b1",
+  "changelog": [
+    {
+      "commit": "ef4807de0cd89559b889a22f6b91b0be8968076a",
+      "subject": "feat(fleet): complete Firstmate operator parity on OpenCode 2 (#5)"
+    },
+    {
+      "commit": "26a780850e99fd856922dabc26a46756218d2aac",
+      "subject": "feat(release): add manifest-gated upgrade and rollback adoption (#6)"
+    },
+    {
+      "commit": "2ecbdd82badf707a620b296eb651cbb93f9aa203",
+      "subject": "feat(fleet): add OC2 merge queue and attended-waiver handoff contract (#7)"
+    },
+    {
+      "commit": "3a7417f6548638421ec980043cec464c8989bd66",
+      "subject": "feat(fleet): add OC2-native captain-hold and completion contract (#9)"
+    },
+    {
+      "commit": "cd1f64d0129b6c00fe91a99f0e93dca2648abba7",
+      "subject": "feat(fleet): add read-only OC2 usage admission (#8)"
+    },
+    {
+      "commit": "657ad93b994d94059258ec7b9a980cf27c012eb3",
+      "subject": "feat(fleet): add OC2-native attention events (#2)"
+    },
+    {
+      "commit": "dbdf554fbdf8e18854d564b036ac8b8395b4b020",
+      "subject": "feat(fleet): add project migration delivery policies (#1)"
+    },
+    {
+      "commit": "379854368de5083d3d16d8fdbb2977a533c6ce3f",
+      "subject": "feat(peer-bridge): add OC2 peer bridge client and liaison tools (#3)"
+    },
+    {
+      "commit": "871983c17780b7661acdd590f4a02b1776126513",
+      "subject": "fix(peer-bridge): sign absent project as empty string in peer signature material (#4)"
+    },
+    {
+      "commit": "246905d5cc28e762f64d4bbb5b5ce075cc5a700b",
+      "subject": "release: cut 0.3.0 candidate with explicit 0.2.0 upgrade and rollback policy"
+    }
+  ],
+  "artifacts": [
+    {
+      "name": "firstmate-opencode2-0.3.0-runtime.tar",
+      "bytes": 778240,
+      "sha256": "c1753dd8131a4f9abf4075cab528724e683dcd008aa0303037c581d914fb6ef1"
+    },
+    {
+      "name": "firstmate-opencode2-0.3.0-source.tar",
+      "bytes": 1300480,
+      "sha256": "ea19fd72a1a8fc4b9e739b22b24d40f18ce6968eaea3a85cac716fffa6b03ab9"
+    }
+  ]
+}

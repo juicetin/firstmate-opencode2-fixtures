@@ -42,6 +42,7 @@ export const releaseCompatibility: ReleaseCompatibilityPolicy = {
   node: { minimum: "24.0.0" },
   paths: [
     { from: "0.1.0", to: "0.2.0", upgrade: true, rollback: true },
+    { from: "0.2.0", to: "0.3.0", upgrade: true, rollback: true },
   ],
 };
 
