@@ -32,6 +32,15 @@ export class OpenCodeRecords implements Records {
     await this.context.storage.set(this.prefix + key, data);
   }
 
+  async compareAndSet<T extends { revision: number }>(key: string, expected: number | undefined, value: T) {
+    return openCodeSerial.run(`records:${this.prefix}${key}`, async () => {
+      const current = await this.get<{ revision?: number }>(key);
+      if (expected === undefined ? current !== undefined : current?.revision !== expected) return false;
+      await this.set(key, value);
+      return true;
+    });
+  }
+
   async remove(key: string) {
     await this.context.storage.remove(this.prefix + key);
   }

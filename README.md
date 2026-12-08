@@ -64,6 +64,7 @@ Set `FIRSTMATE_RELEASE_EVIDENCE` to save its manifest, compatibility, custody, d
 The integration command starts its own OpenCode 2.4.5 servers on loopback with isolated XDG directories and a local scripted model.
 It drives both the original worker tools and a neutral liaison across two independent Git repositories through the published client.
 It uses deterministic `quota-axi` 0.1.59 cache-format snapshots for fleet usage admission, so no live provider credential or quota read is involved.
+The peer-bridge fixture suite uses only synthetic homes and recording fake OpenCode servers; set `FIRSTMATE_PEER_EVIDENCE_DIR` to retain raw P15 requests, responses, record exports, restart timestamps, and fake-server logs.
 Set `FIRSTMATE_TEST_OPENCODE` to use a specific 2.4.5 binary.
 The [CI workflow](.github/workflows/ci.yml) runs typechecking and both suites on pull requests, with OpenCode installed from the pinned CLI package.
 

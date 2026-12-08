@@ -23,6 +23,43 @@ See the [acceptance inventory](parity.md) for cutover blockers.
 
 4. Open that same session and select the `liaison` agent with a tool-capable model.
 
+### Optional peer-home bridge (OC2 client only)
+
+The OC2 client can call a separately installed, main-firstmate-owned
+`fm.peer-home.v1` adapter. It is disabled unless all three required options
+are present:
+
+```jsonc
+{
+  "fleet_peer_bridge": "/absolute/path/to/fm-peer-bridge.sh",
+  "fleet_peer_bridge_sha256": "64 lowercase hex characters",
+  "fleet_peer_key_file": "/absolute/path/to/0600-key",
+  "fleet_peer_key_id": "k1",
+  "fleet_peer_timeout_ms": 3000
+}
+```
+
+The adapter must be a pinned executable and the key must be a regular
+operator-owned `0400`/`0600` file. The plugin verifies both before use and
+never passes the key on argv or in the environment. `fleet_peer_timeout_ms`
+only shortens the contract's per-operation ceilings.
+
+Only the liaison receives `fleet_peer_list`, `fleet_peer_route`,
+`fleet_peer_status`, and `fleet_peer_reconcile`; build workers and the
+supervision agent do not. `fleet_peer_route` requires a stable retry key (or
+an exact request ID) and never accepts a URL, session, command, or path.
+`fleet_peer_status` can fetch only the exact `report=data/*.md` pointer the
+adapter offered for that correlation. Reconcile runs for `owner=oc2` peers
+only, at startup and on the existing five-minute supervision schedule.
+`fleet_status` shows peer request state, while `fleet_ahoy` shows unresolved
+peer escalations and offered document pointers.
+
+This OC2 client does not implement the main adapter, legacy watcher
+exclusion, owner transfer, or SSH. Live owner transfer and live P15 remain
+deferred to the joint rehearsal; see [the client boundary](peer-bridge.md)
+and [P15 matrix](p15-peer-matrix.md). Without this configuration all existing
+fleet behavior is unchanged.
+
 Run one OpenCode service per data directory.
 The fleet ID is tied to the configured native session and absolute neutral path.
 Changing either starts a separate scope; moving the liaison breaks authorization until it returns to the recorded location.
@@ -223,7 +260,8 @@ See [the captain-hold lifecycle](captain-hold-lifecycle.md) for the full record 
   A provider compaction hides that history from the sweep; the entry says so and the receipt lists it under `unreadable`.
   `fleet_memory_import` proposes the list entries of an existing Markdown memory file and reports how many other lines it skips.
   Operator notes are loaded into the liaison's context, and the cascade adds each registered project's notes to its own workers' prompts without crossing project boundaries.
-  Remote secondmate and remote-lead cascades stay with the legacy Stow path because this fleet has no cross-home transport.
+  When the optional peer bridge is configured, `completeSweep` also sends only eligible project entries to matching peers and records per-peer transport/budget receipts; operator memory never leaves OC2.
+  Without that bridge, remote secondmate and remote-lead cascades stay with the legacy Stow path.
 - **Quiet:** Approve quiet posture to keep routine successful notices in status rather than in the conversation.
   Attended decisions stay available.
 - **Away:** Approve away posture to keep routine notices in status and suspend attended publication, validation decisions and registry changes.

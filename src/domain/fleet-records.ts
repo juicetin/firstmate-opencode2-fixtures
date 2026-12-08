@@ -173,4 +173,12 @@ export interface Records {
   set<T>(key: string, value: T): Promise<void>;
   remove(key: string): Promise<void>;
   list<T>(prefix: string, limit?: number, cursor?: string): Promise<T[]>;
+  /**
+   * Optional atomic revision check supplied by native plugin storage. Peer
+   * records use it when available and a serializer-backed revision check for
+   * in-memory fixtures and runtimes that do not expose one.
+   */
+  compareAndSet?<T extends { revision: number }>(
+    key: string, expected: number | undefined, value: T,
+  ): Promise<boolean>;
 }

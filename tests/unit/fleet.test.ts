@@ -6,6 +6,8 @@ import { Attention, attentionID } from "../../src/domain/attention.ts";
 import type { NativePushNotification } from "../../src/domain/attention.ts";
 import { Fleet } from "../../src/domain/fleet.ts";
 import type { Platform } from "../../src/domain/fleet.ts";
+import { PeerBridge } from "../../src/domain/peer-bridge.ts";
+import type { PeerRequest, PeerTransport } from "../../src/domain/peer-bridge-contract.ts";
 import type { PipelineRun, Project, Records, Task, TaskInput } from "../../src/domain/fleet-records.ts";
 import { noteCost } from "../../src/domain/memory.ts";
 import { createMergeHandoffEvidence, MERGE_QUEUE_BLOCKER } from "../../src/domain/merge-handoff.ts";
@@ -94,7 +96,11 @@ function unmeasurableQuota(selection: ModelSelection): QuotaSnapshot {
   };
 }
 
-function harness(policy: Partial<Project> = {}, memory: { budget?: number; passHorizon?: boolean } = {}) {
+function harness(
+  policy: Partial<Project> = {},
+  memory: { budget?: number; passHorizon?: boolean } = {},
+  peers?: PeerBridge,
+) {
   const data = new Map<string, unknown>();
   const records: Records = {
     async get<T>(key: string) { return structuredClone(data.get(key)) as T | undefined; },
@@ -229,10 +235,10 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
       state.scheduled = active;
     },
   };
-  fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory, attention);
+  fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory, attention, peers);
   const restart = () => {
     attention = makeAttention();
-    fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory, attention);
+    fleet = new Fleet(parentID, { directory: "/neutral", projectID: "neutral" }, runtime, store, records, serial, platform, memory, attention, peers);
     return fleet;
   };
   const approve = async (proposal: unknown) => {
@@ -1494,4 +1500,79 @@ test("an unknown quota cannot be recorded as healthy", async () => {
     /does not match its quota evidence/,
   );
   assert.equal((await lab.fleet.status(parentID, task.id) as { status: string }).status, "held");
+});
+
+test("completeSweep sends only eligible project memory to peer cascades", async () => {
+  const requests: PeerRequest[] = [];
+  const identity = {
+    home: "/tmp/peer-a",
+    home_key: "local:/tmp/peer-a",
+    parent: "local:/tmp/main",
+    server: { profile: "desktop", url: "http://127.0.0.1:4096", session: "ses_peer" },
+  };
+  const descriptor = {
+    peer: "peer-a",
+    projects: ["app"],
+    owner: "oc2",
+    enabled: true,
+    allow_projectless: false,
+    allowed_ops: ["peer.describe", "peer.admit", "peer.status", "peer.reconcile", "peer.memory.cascade", "peer.doc.get"],
+    identity,
+  };
+  const transport: PeerTransport = {
+    async call(request) {
+      requests.push(request);
+      const base = {
+        schema: "fm.peer-home.v1",
+        request_id: request.request_id,
+        op: request.op,
+        status: "ok",
+        observed_at: Math.floor(Date.now() / 1000),
+      };
+      const response = request.op === "peer.describe"
+        ? { ...base, peers: [descriptor] }
+        : request.op === "peer.memory.cascade"
+          ? {
+            ...base,
+            peer: request.peer,
+            identity,
+            peers: [{ peer: request.peer, transport: "agent", result: "queued", corr: "0123456789abcdef",
+              budget_before: 1, budget_after: null }],
+          }
+          : { ...base, status: "error", error: { code: "unsupported_contract" } };
+      return { ok: true, response, raw: JSON.stringify(response), durationMs: 1 };
+    },
+  };
+  const peerData = new Map<string, unknown>();
+  const peerRecords: Records = {
+    async get<T>(key: string) { return structuredClone(peerData.get(key)) as T | undefined; },
+    async set<T>(key: string, value: T) { peerData.set(key, structuredClone(value)); },
+    async remove(key: string) { peerData.delete(key); },
+    async list<T>(prefix: string) {
+      return [...peerData].filter(([key]) => key.startsWith(prefix)).map(([, value]) => structuredClone(value) as T);
+    },
+  };
+  const peers = new PeerBridge({
+    liaisonID: parentID,
+    transport,
+    records: peerRecords,
+    serial: new Serial(),
+    key: Buffer.alloc(32, 7),
+    keyID: "k_test",
+  });
+  const h = harness({}, {}, peers);
+  await h.fleet.memory(parentID, undefined, { key: "operator-secret", text: "Never leave this home." });
+  await h.fleet.memory(parentID, "app", { key: "project-note", text: "Project-only fact." });
+  h.state.messages = [{ id: "m1", role: "user", text: "sweep" }];
+  const receipt = await h.fleet.completeSweep(parentID, "m1") as unknown as {
+    peers: { project: string; peer: string; result: string }[];
+  };
+  const cascades = requests.filter((request) => request.op === "peer.memory.cascade");
+  assert.equal(cascades.length, 1);
+  const payload = cascades[0]!.payload as { project: string; entries: { key: string; text: string }[] };
+  assert.equal(payload.project, "app");
+  assert.deepEqual(payload.entries.map(({ key }) => key), ["project-note"]);
+  assert.doesNotMatch(JSON.stringify(payload), /operator-secret|Never leave this home/);
+  assert.deepEqual(receipt.peers.map(({ project, peer, result }) => ({ project, peer, result })),
+    [{ project: "app", peer: "peer-a", result: "queued" }]);
 });

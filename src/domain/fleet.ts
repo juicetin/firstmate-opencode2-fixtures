@@ -10,6 +10,9 @@ import type {
 } from "./fleet-records.ts";
 import { validateProjectPolicy } from "./project-policy.ts";
 import { artifactID, renderReviewArtifact, validateAnnotationFile } from "../review/artifact.ts";
+import { PeerBridge } from "./peer-bridge.ts";
+import type { PeerReconcileInput, PeerRouteInput, PeerStatusInput } from "./peer-bridge.ts";
+import { payloadHash } from "./peer-bridge-contract.ts";
 import { budgetReport, curateMemory, memoryContext, normalizeNote, noteCost } from "./memory.ts";
 import type { ArchivedMemory, MemoryEvidence, MemoryNote, MemoryScope, MemoryTier } from "./memory.ts";
 import type { ValidationResult } from "../ports/workspace-provider.ts";
@@ -188,11 +191,13 @@ export class Fleet {
   private readonly memoryBudget: number;
   private readonly memoryPassHorizon: boolean;
   private readonly nativeAttention?: Attention;
+  private readonly peers?: PeerBridge;
 
   constructor(
     parentID: string, location: { directory: string; projectID: string }, runtime: AgentRuntime,
     workers: StateStore, records: Records, serial: Serial, platform: Platform,
     memory: { budget?: number; passHorizon?: boolean } = {}, attention?: Attention,
+    peers?: PeerBridge,
   ) {
     this.parentID = parentID;
     this.location = location;
@@ -204,6 +209,7 @@ export class Fleet {
     this.memoryBudget = memory.budget ?? 7_500;
     this.memoryPassHorizon = memory.passHorizon ?? false;
     this.nativeAttention = attention;
+    this.peers = peers;
   }
 
   async requireLiaison(parentID: string) {
@@ -213,6 +219,30 @@ export class Fleet {
       parent.directory !== this.location.directory || parent.projectID !== this.location.projectID) {
       throw new Error("The fleet liaison must be the configured unarchived root session at its neutral location.");
     }
+  }
+
+  async peerList(parentID: string, input: { peer?: string; probe?: boolean; refresh?: boolean } = {}) {
+    await this.requireLiaison(parentID);
+    if (!this.peers) throw new Error("The peer bridge is not configured.");
+    return this.peers.describe(input);
+  }
+
+  async peerRoute(parentID: string, input: PeerRouteInput) {
+    await this.requireLiaison(parentID);
+    if (!this.peers) throw new Error("The peer bridge is not configured.");
+    return this.peers.route(input);
+  }
+
+  async peerStatus(parentID: string, input: PeerStatusInput) {
+    await this.requireLiaison(parentID);
+    if (!this.peers) throw new Error("The peer bridge is not configured.");
+    return this.peers.status(input);
+  }
+
+  async peerReconcile(parentID: string, input: PeerReconcileInput = {}) {
+    await this.requireLiaison(parentID);
+    if (!this.peers) throw new Error("The peer bridge is not configured.");
+    return this.peers.reconcile(input);
   }
 
   async canWake(worker: WorkerRecord) {
@@ -844,8 +874,15 @@ export class Fleet {
       const policy = task.captain?.active ? task.captain.prPolicy : undefined;
       if (policy) await this.settlePrForTask(this.parentID, id, policy.url).catch(() => undefined);
     }));
+    const peer = this.peers
+      ? await this.peers.reconcile().catch((error: unknown) => ({
+        status: "error" as const, replay: false, peers: [], events: [], replies: [], escalations: [],
+        errors: [{ code: "internal" as const, message: errorText(error), retryable: true }],
+      }))
+      : undefined;
     const failed = results.find((result) => result.status === "rejected");
     if (failed) throw failed.reason;
+    return { peer };
   }
 
   private async releasable(taskID: string) {
@@ -960,13 +997,14 @@ export class Fleet {
     await this.requireLiaison(parentID);
     if (id) {
       const task = await this.task(id);
-      const [worker, pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence, captainStatus, captainVerification, admission] = await Promise.all([
+      const [worker, pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence, captainStatus, captainVerification, admission, peer] = await Promise.all([
         this.workers.get(id), this.records.get<PipelineRun>(`pipeline/${id}`),
         this.records.get<Validation>(validationKey(id)), this.records.list(`feedback/${id}/`),
         this.records.list<MergeHandoff>(`merge-handoffs/${id}/`),
         this.records.list<ImportedMergeEvidence>(`merge-evidence/${id}/`),
         this.captainStatusRecord(id), this.captainVerifyResult(id),
         this.records.get<UsageAdmission>(admissionKey(id)),
+        this.peers ? this.peers.statusView() : undefined,
       ]);
       const [attention, heartbeat] = await Promise.all([
         this.nativeAttention?.list({ state: "all", subject: id }),
@@ -975,6 +1013,7 @@ export class Fleet {
       return {
         ...this.taskView(task, worker, true, admission), pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence,
         captainStatus, captainVerification, attention, heartbeat,
+        ...(peer ? { peer, peerRequests: peer.requests } : {}),
       };
     }
     if (cursor && !/^ses_[a-f0-9]{32}$/.test(cursor)) throw new Error("Supply a cursor from the preceding fleet page.");
@@ -989,9 +1028,11 @@ export class Fleet {
       const [worker, admission] = await Promise.all([this.workers.get(task.id), this.records.get<UsageAdmission>(admissionKey(task.id))]);
       return this.taskView(task, worker, false, admission);
     }));
+    const peer = this.peers ? await this.peers.statusView() : undefined;
     return {
       liaison: parentID, posture, maintenance: await this.records.get<Maintenance>("maintenance"), projects, total: cursor || tasks.length > count ? undefined : tasks.length,
       next: tasks.length > count ? rows.at(-1)?.id : undefined, tasks: rows, captain, attention, heartbeat,
+      ...(peer ? { peer, peerRequests: peer.requests } : {}),
     };
   }
 
@@ -1016,12 +1057,20 @@ export class Fleet {
         id: task.id, review: await this.forge(parentID, task.id).catch((error: unknown) => ({ error: errorText(error) })),
       })))
       : undefined;
+    const [peerEscalations, peerDocuments] = this.peers
+      ? await Promise.all([this.peers.escalations(), this.peers.documents()])
+      : [[], []];
     return {
       open: decisions.filter(({ state }) => state === "pending" || state === "applying").map((entry) => this.summary(entry)),
       recent: decisions.slice(0, 20).map((entry) => this.summary(entry)),
       fleet, enriched, captain: "tasks" in fleet ? fleet.captain : undefined,
       attention: await this.nativeAttention?.list({ state: "active", limit: 20 }),
       heartbeat: await this.nativeAttention?.heartbeatStatus(),
+      ...(this.peers ? {
+        peerEscalations,
+        peerDocuments,
+        peer: { escalations: peerEscalations, documents: peerDocuments },
+      } : {}),
     };
   }
 
@@ -1374,6 +1423,37 @@ export class Fleet {
       entry.workers = (await this.workers.list()).filter((worker) =>
         worker.contract?.project === entry.project && worker.status !== "cleaned").map(({ id }) => id).sort();
     }
+    const peerCascades: {
+      project: string;
+      peers: Awaited<ReturnType<PeerBridge["cascade"]>>["peers"];
+      error?: { code: string; message: string };
+    }[] = [];
+    if (this.peers) {
+      for (const scope of result.scopes) {
+        if (scope.scope === "operator" || scope.notes.length === 0) continue;
+        const entries = scope.notes.flatMap(({ key, text }) => {
+          const safe = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").replace(/\s*\r?\n\s*/g, " ").trim();
+          return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key) && safe ? [{ key, text: safe.slice(0, 2_000) }] : [];
+        });
+        if (!entries.length) continue;
+        const entriesHash = payloadHash(entries);
+        const cascadeID = `csc_${createHash("sha256").update(JSON.stringify([
+          this.parentID, through, scope.scope, entriesHash,
+        ])).digest("hex").slice(0, 32)}`;
+        try {
+          const peers = await this.peers.cascade({ cascadeID, project: scope.scope, entries });
+          peerCascades.push({ project: scope.scope, peers: peers.peers });
+        } catch (error) {
+          // A peer transport must not roll back or block the primary sweep.
+          peerCascades.push({
+            project: scope.scope,
+            peers: [],
+            error: { code: "internal", message: errorText(error) },
+          });
+        }
+      }
+    }
+    const peerRows = peerCascades.flatMap(({ project, peers }) => peers.map((peer) => ({ project, ...peer })));
     const receipt = {
       at: now, through, saved: notes.map(({ project, key }) => ({ project, key })), leftOpen,
       reinforced: reinforced.map(({ project, key, evidence }) => ({ project, key, evidence })),
@@ -1382,6 +1462,7 @@ export class Fleet {
       before, actions: result.actions,
       archived: result.archived.map(({ scope, key, reason, tier, reinforcedAt }) => ({ scope, key, reason, tier, reinforcedAt })),
       budget: result.budget, cascade,
+      ...(this.peers ? { peers: peerRows, peerCascades } : {}),
     };
     await this.records.set(`stow/receipts/${receipt.at}`, receipt);
     await this.records.set(`stow/cascade/${receipt.at}`, cascade);
@@ -1500,6 +1581,20 @@ export class Fleet {
       } else {
         await this.closeDecisionAttention(decision);
       }
+    }
+    if (this.peers) {
+      // Startup replay reuses the same durable ack handshake as supervision.
+      // Peer failures are recorded as unknown and never authorize local
+      // failover or block ordinary fleet recovery.
+      await this.peers.recover().catch((error: unknown) => ({
+        status: "unknown" as const,
+        replay: true,
+        peers: [],
+        events: [],
+        replies: [],
+        escalations: [],
+        errors: [{ code: "internal" as const, message: errorText(error), retryable: true }],
+      }));
     }
     await this.heartbeat();
   }

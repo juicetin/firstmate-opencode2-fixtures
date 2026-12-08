@@ -84,6 +84,33 @@ The liaison plugin's OpenCode event subscription drives reconciliation while it 
 Startup and explicit reconciliation reread persisted decisions and native state.
 The plugin stores notices before replay boundaries and uses stable native message IDs, so rereading an outcome does not start a second notice for that turn.
 
+## Peer-home bridge client
+
+`src/domain/peer-bridge.ts` is the dedicated `fm.peer-home.v1` client boundary;
+`src/adapters/opencode2/peer-transport.ts` owns the pinned subprocess, digest,
+key-file checks, and HMAC signing. Fleet does not scatter subprocess calls
+through its worker paths. The four liaison-only peer tools are registered only
+when the bridge is configured, and the native build and supervision agents are
+explicitly denied those tool names.
+
+The client stores revision-checked request, reply, event, cursor, cascade, and
+redacted audit records under the fleet control prefix. Admission, worker
+acknowledgement, and correlated reply are separate facts. Reconcile persists
+events before sending candidate-cursor/ack tokens, startup recovery replays
+with the same handshake, and ownership is re-read before a peer's attention
+stream is consumed. `fleet_status` exposes request state and `fleet_ahoy`
+exposes unresolved escalations and offered document pointers.
+
+Memory cascade is an internal `completeSweep` operation, never an arbitrary
+peer write tool. Only curated project entries are sent, operator memory stays
+local, and per-home transport/budget results remain separate. The adapter
+owns physical registry, identity, inbox, pending-reply, document, and memory
+file semantics. See [the client contract](peer-bridge.md) and [P15 matrix](p15-peer-matrix.md).
+
+The main-firstmate adapter and live logical-owner transfer are separate
+deliverables. The OC2 fixture suite does not change owner records or claim
+live P15 completion.
+
 Git handles ref and ancestry proof.
 Project policy distinguishes non-publishing local-only remotes from the GitHub base and fork push repositories; a remote's presence never supplies publication authority.
 The GitHub adapter uses the existing `gh-axi` transport, pushes a fork direct-PR branch only to the configured fork, opens the PR against the upstream base, and binds a direct merge to the verified pull head, head repository, and SHA.
