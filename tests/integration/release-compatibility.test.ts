@@ -22,7 +22,7 @@ async function setVersion(repo: string, version: string) {
   await writeFile(join(repo, "package-lock.json"), `${JSON.stringify(lock, null, 2)}\n`);
 }
 
-test("0.2.0 to 0.3.0 compatibility allows both directions and refuses unlisted pairs", { timeout: 60_000 }, async (t) => {
+test("release compatibility allows the 0.3.1 patch pair in both directions and refuses unlisted, same-version, and unverified releases", { timeout: 60_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "firstmate-release-compatibility-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, "repo");
@@ -52,7 +52,7 @@ test("0.2.0 to 0.3.0 compatibility allows both directions and refuses unlisted p
 
   const manifests = new Map<string, ReleaseManifest>();
   const directories = new Map<string, string>();
-  for (const [version, marker] of [["0.1.0", "A"], ["0.2.0", "B"], ["0.3.0", "C"]] as const) {
+  for (const [version, marker] of [["0.1.0", "A"], ["0.2.0", "B"], ["0.3.0", "C"], ["0.3.1", "D"]] as const) {
     await setVersion(repo, version);
     await writeFile(join(repo, "RELEASE"), `release ${marker}\n`);
     git("add", "-A");
@@ -68,7 +68,9 @@ test("0.2.0 to 0.3.0 compatibility allows both directions and refuses unlisted p
     manifest: manifests.get(version)!,
     artifactDirectory: directories.get(version)!,
   });
-  const [v010, v020, v030] = await Promise.all([verify("0.1.0"), verify("0.2.0"), verify("0.3.0")]);
+  const [v010, v020, v030, v031] = await Promise.all([
+    verify("0.1.0"), verify("0.2.0"), verify("0.3.0"), verify("0.3.1"),
+  ]);
 
   const upgrade = checkReleaseCompatibility({
     source: v020, target: v030, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
@@ -85,6 +87,18 @@ test("0.2.0 to 0.3.0 compatibility allows both directions and refuses unlisted p
   assert.equal(checkReleaseCompatibility({
     source: v010, target: v020, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
   }).to, "0.2.0");
+  const patchUpgrade = checkReleaseCompatibility({
+    source: v030, target: v031, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
+  });
+  assert.equal(patchUpgrade.from, "0.3.0");
+  assert.equal(patchUpgrade.to, "0.3.1");
+  assert.equal(patchUpgrade.artifacts, "verified");
+  const patchRollback = checkReleaseCompatibility({
+    source: v031, target: v030, direction: "rollback", opencode: "2.4.5", node: "24.15.0",
+  });
+  assert.equal(patchRollback.from, "0.3.1");
+  assert.equal(patchRollback.to, "0.3.0");
+  assert.equal(patchRollback.artifacts, "verified");
   assert.throws(() => checkReleaseCompatibility({
     source: v010, target: v030, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
   }), /refuses upgrade from 0\.1\.0 to 0\.3\.0/);
@@ -92,10 +106,26 @@ test("0.2.0 to 0.3.0 compatibility allows both directions and refuses unlisted p
     source: v030, target: v010, direction: "rollback", opencode: "2.4.5", node: "24.15.0",
   }), /refuses rollback from 0\.3\.0 to 0\.1\.0/);
   assert.throws(() => checkReleaseCompatibility({
+    source: v020, target: v031, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
+  }), /refuses upgrade from 0\.2\.0 to 0\.3\.1/);
+  assert.throws(() => checkReleaseCompatibility({
+    source: v031, target: v020, direction: "rollback", opencode: "2.4.5", node: "24.15.0",
+  }), /refuses rollback from 0\.3\.1 to 0\.2\.0/);
+  assert.throws(() => checkReleaseCompatibility({
+    source: v031, target: v010, direction: "rollback", opencode: "2.4.5", node: "24.15.0",
+  }), /refuses rollback from 0\.3\.1 to 0\.1\.0/);
+  assert.throws(() => checkReleaseCompatibility({
     source: v030, target: v030, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
   }), /same release/);
   assert.throws(() => checkReleaseCompatibility({
+    source: v031, target: v031, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
+  }), /same release/);
+  assert.throws(() => checkReleaseCompatibility({
     source: { manifest: manifests.get("0.2.0")!, attestation: "00" }, target: v030,
+    direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
+  }), /unverified/);
+  assert.throws(() => checkReleaseCompatibility({
+    source: v030, target: { manifest: manifests.get("0.3.1")!, attestation: "00" },
     direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
   }), /unverified/);
 });

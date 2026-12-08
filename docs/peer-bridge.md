@@ -184,9 +184,11 @@ coverage, not a production pass.
 
 The `v0.3.0` tag remains the current published release candidate, but this
 branch adds OC2 behavior required by the B08-B10 boundary. The tagged v0.3.0
-artifact must not be represented as passing that boundary on its own; a
-coordinated successor candidate is required before a fresh real-client P15
-run can be accepted. No release is cut here.
+artifact must not be represented as passing that boundary on its own. A
+`0.3.1` patch successor carrying this boundary is prepared in package
+metadata, compatibility policy, and tests; see "Version 0.3.1 (prepared, not
+released)" in `docs/release.md` for its status and acceptance gate. No
+release is cut here.
 
 ## Deferred live integration
 

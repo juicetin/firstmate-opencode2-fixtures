@@ -54,5 +54,7 @@ rehearsal work, and the bridge must stay disabled/legacy-owned until they pass.
 The B08-B10 regression boundary is now explicit on the OC2 side. The current
 `v0.3.0` tag is not sufficient evidence for that boundary because this branch
 adds the identity-error quarantine and cascade aggregate-status hardening.
-A coordinated successor candidate is required; no release, live-home switch,
-or secondmate migration is performed by this work.
+A `0.3.1` patch successor carrying this boundary is prepared but not yet
+accepted; see "Version 0.3.1 (prepared, not released)" in `docs/release.md`.
+No release, live-home switch, or secondmate migration is performed by this
+work.

@@ -130,8 +130,45 @@ test("compatibility refuses unverified, unsupported, and incompatible release tr
     node: "24.15.0",
     artifacts: "verified",
   });
+  const patchManifest = manifest({
+    version: "0.3.1",
+    tag: "v0.3.1",
+    commit: "7".repeat(40),
+    tree: "8".repeat(40),
+  });
+  const patch = attestVerifiedRelease(patchManifest);
+  assert.deepEqual(checkReleaseCompatibility({
+    source: next, target: patch, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
+  }), {
+    policy: "firstmate-oc2-release-compatibility/v1",
+    direction: "upgrade",
+    from: "0.3.0",
+    to: "0.3.1",
+    source: { version: "0.3.0", tag: "v0.3.0", commit: "5".repeat(40), tree: "6".repeat(40) },
+    target: { version: "0.3.1", tag: "v0.3.1", commit: "7".repeat(40), tree: "8".repeat(40) },
+    opencode: "2.4.5",
+    node: "24.15.0",
+    artifacts: "verified",
+  });
+  assert.deepEqual(checkReleaseCompatibility({
+    source: patch, target: next, direction: "rollback", opencode: "2.4.5", node: "24.15.0",
+  }), {
+    policy: "firstmate-oc2-release-compatibility/v1",
+    direction: "rollback",
+    from: "0.3.1",
+    to: "0.3.0",
+    source: { version: "0.3.1", tag: "v0.3.1", commit: "7".repeat(40), tree: "8".repeat(40) },
+    target: { version: "0.3.0", tag: "v0.3.0", commit: "5".repeat(40), tree: "6".repeat(40) },
+    opencode: "2.4.5",
+    node: "24.15.0",
+    artifacts: "verified",
+  });
   assert.throws(() => checkReleaseCompatibility({
     source: { manifest: sourceManifest, attestation: "00" }, target,
+    direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
+  }), /unverified/);
+  assert.throws(() => checkReleaseCompatibility({
+    source: next, target: { manifest: patchManifest, attestation: "00" },
     direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
   }), /unverified/);
   assert.throws(() => checkReleaseCompatibility({
@@ -141,10 +178,19 @@ test("compatibility refuses unverified, unsupported, and incompatible release tr
     source: next, target: source, direction: "rollback", opencode: "2.4.5", node: "24.15.0",
   }), /refuses rollback from 0\.3\.0 to 0\.1\.0/);
   assert.throws(() => checkReleaseCompatibility({
+    source: target, target: patch, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
+  }), /refuses upgrade from 0\.2\.0 to 0\.3\.1/);
+  assert.throws(() => checkReleaseCompatibility({
+    source: patch, target, direction: "rollback", opencode: "2.4.5", node: "24.15.0",
+  }), /refuses rollback from 0\.3\.1 to 0\.2\.0/);
+  assert.throws(() => checkReleaseCompatibility({
     source, target: source, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
   }), /same release/);
   assert.throws(() => checkReleaseCompatibility({
     source: next, target: next, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
+  }), /same release/);
+  assert.throws(() => checkReleaseCompatibility({
+    source: patch, target: patch, direction: "upgrade", opencode: "2.4.5", node: "24.15.0",
   }), /same release/);
   assert.throws(() => checkReleaseCompatibility({
     source, target, direction: "upgrade", opencode: "2.4.4", node: "24.15.0",
@@ -158,6 +204,7 @@ test("compatibility refuses unverified, unsupported, and incompatible release tr
   assert.deepEqual(releaseCompatibility.paths, [
     { from: "0.1.0", to: "0.2.0", upgrade: true, rollback: true },
     { from: "0.2.0", to: "0.3.0", upgrade: true, rollback: true },
+    { from: "0.3.0", to: "0.3.1", upgrade: true, rollback: true },
   ]);
 });
 

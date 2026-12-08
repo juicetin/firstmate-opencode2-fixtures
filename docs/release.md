@@ -11,6 +11,7 @@ Live adoption belongs to the later cutover tasks.
 A manifest records the package name, release version, tag, full commit, full tree, commit-level changelog, and SHA-256 hashes and byte lengths of the source and runtime archives.
 It has no timestamp, so the same tag and artifacts produce the same bytes.
 The `v0.1.0` and `v0.2.0` manifests are historical acceptance evidence and must not be re-tagged, overwritten, or regenerated in place.
+The `0.3.1` successor is prepared in package metadata and compatibility policy only: there is no `release/v0.3.1.json`, `v0.3.1` tag, or final artifact set yet.
 
 Build the artifacts into an empty directory, create the manifest, and verify both before any swap:
 
@@ -82,6 +83,18 @@ npm run release:verify -- --manifest release/v0.3.0.json \
   --artifact-dir /isolated/artifacts/v0.3.0
 ```
 
+## Version 0.3.1 (prepared, not released)
+
+`0.3.1` is a patch successor to `0.3.0`, not a new feature line.
+It carries the merged B08-B10 peer identity/grant/cascade boundary hardening, which fixes the peer descriptor, grant, and cascade checks without adding a feature line, so the patch component advances while the `v0.3.0` tag, manifest, and acceptance evidence remain historical.
+
+This preparation updates package metadata, compatibility policy, documentation, and tests only.
+It deliberately does not create a `v0.3.1` tag, `release/v0.3.1.json`, or final release artifacts, and it does not publish or claim exact-candidate acceptance.
+`v0.3.0` remains the current release until the main-firstmate descriptor fix lands and the real-client joint P15 test passes.
+After that gate, firstmate will coordinate the tag, manifest, artifacts, and exact-candidate custody run.
+Until then, the `0.3.0` to `0.3.1` compatibility entries are prepared policy only, not evidence that a tagged or manifested `v0.3.1` candidate has been accepted.
+The unit and integration tests use disposable synthetic fixtures only; they do not create a repository `v0.3.1` tag, `release/v0.3.1.json`, final artifacts, or exact-candidate acceptance evidence.
+
 ## Compatibility policy
 
 `src/domain/release.ts` owns the executable compatibility policy.
@@ -93,6 +106,8 @@ The current matrix is deliberately explicit:
 | Rollback | `0.2.0` | `0.1.0` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify. |
 | Upgrade | `0.2.0` | `0.3.0` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify. |
 | Rollback | `0.3.0` | `0.2.0` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify. |
+| Upgrade | `0.3.0` | `0.3.1` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify; prepared, not yet accepted. |
+| Rollback | `0.3.1` | `0.3.0` | `2.4.5` or a later compatible `2.x` | `24.0.0` or later | Allowed only after both manifests and artifact sets verify; prepared, not yet accepted. |
 | Any other pair | Any | Any | Any | Any | Refused. |
 | Same version | Any | Same | Any | Any | Refused because there is no adoption to perform. |
 | Unverified source or target | Any | Any | Any | Any | Refused. |
@@ -100,6 +115,8 @@ The current matrix is deliberately explicit:
 The policy refuses unsupported future releases rather than assuming that a higher version is compatible.
 The `0.2.0` to `0.3.0` entry is deliberate because the candidate is a new minor release with an exact tagged manifest and artifact set.
 An upgrade from `0.3.0` to a future release needs a new explicit policy entry and evidence.
+The `0.3.0` to `0.3.1` entry is equally explicit and covers only the prepared patch boundary.
+Any upgrade from `0.3.1` to a future release needs its own explicit policy entry and evidence, and the entry never substitutes for the missing manifest, artifact verification, or joint gate.
 
 Check both directions before the rehearsal:
 
@@ -127,6 +144,23 @@ npm run release:check -- \
   --source-artifacts /isolated/artifacts/v0.3.0 \
   --target-manifest release/v0.2.0.json \
   --target-artifacts /isolated/artifacts/v0.2.0 \
+  --direction rollback --opencode 2.4.5 --node 24.15.0
+```
+
+After the joint gate, once firstmate has created `release/v0.3.1.json` and the final artifact set, check the new pair in both directions:
+
+```sh
+npm run release:check -- \
+  --source-manifest release/v0.3.0.json \
+  --source-artifacts /isolated/artifacts/v0.3.0 \
+  --target-manifest release/v0.3.1.json \
+  --target-artifacts /isolated/artifacts/v0.3.1 \
+  --direction upgrade --opencode 2.4.5 --node 24.15.0
+npm run release:check -- \
+  --source-manifest release/v0.3.1.json \
+  --source-artifacts /isolated/artifacts/v0.3.1 \
+  --target-manifest release/v0.3.0.json \
+  --target-artifacts /isolated/artifacts/v0.3.0 \
   --direction rollback --opencode 2.4.5 --node 24.15.0
 ```
 
