@@ -163,10 +163,12 @@ Status reads, forge refreshes and native session events can still record what th
 If the automation cannot be removed, the fleet stays open and the drain can be requested again.
 Save the exact plugin revision and OpenCode configuration, and back up that service's data with the service stopped.
 Validate the new revision against the [pinned integration suite](../README.md#verify) in isolation before using it with existing records.
+Verify the source and target release manifests and the explicit compatibility direction with the [release adoption procedure](release.md).
 Leave the same neutral path, liaison ID, data directory and plugin package identity in place.
 After restarting, `fleet_upgrade_resume` lists every difference from the drained record; approving it reopens the fleet and schedules supervision again.
-`tests/integration/upgrade.test.ts` rehearses this between two versioned release directories with a held validation gate, then drains again, restores the earlier release, and rereads the exact head, worktree, run, gate, pending decisions and supervision schedule before resuming.
-To return to the previous revision, drain, restore its files, restart and resume the same way.
+`tests/integration/upgrade.test.ts` rehearses this between two versioned release directories with a held validation gate, then drains again, restores the earlier release, and rereads the exact head, worktree, run, gate, decisions and supervision schedule before resuming.
+Both resume operations require a mismatch list of `[]`.
+To return to the previous revision, drain, restore its verified files, restart and resume the same way.
 
 To roll back the trial, stop new dispatch and finish, recover, or explicitly hand off its active tasks through their current owners.
 Approve `fleet_upgrade_drain`, then record each task ID, worktree path, head, pending decision and pipeline run before disabling the fleet plugin in the trial configuration.

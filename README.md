@@ -3,6 +3,7 @@
 Firstmate coordinates Git work through an OpenCode 2.4.5 liaison and native child sessions.
 The [fleet operator surface](docs/operator.md) gives one liaison in a neutral directory a project registry, backlog, worker controls, native decisions, tiered memory, and review artifacts.
 The [parity inventory](docs/parity.md) records the exercised workflows and the boundaries that still keep an existing installation on its legacy path.
+The [release adoption guide](docs/release.md) defines versioned manifests, upgrade compatibility, and isolated drain/resume/rollback rehearsals.
 
 ## Fleet operation
 
@@ -54,7 +55,11 @@ npm ci
 npm run typecheck
 npm test
 npm run test:integration
+npm run test:release
 ```
+
+The release command rehearses drain, swap, restart, resume, and rollback between two isolated release directories.
+Set `FIRSTMATE_RELEASE_EVIDENCE` to save its manifest, compatibility, custody, decision, schedule, and mismatch evidence.
 
 The integration command starts its own OpenCode 2.4.5 servers on loopback with isolated XDG directories and a local scripted model.
 It drives both the original worker tools and a neutral liaison across two independent Git repositories through the published client.

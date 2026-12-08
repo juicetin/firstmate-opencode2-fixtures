@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { cp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import type { OpenCodeClient } from "@opencode/client";
+import { checkReleaseCompatibility, serializeReleaseManifest } from "../../src/domain/release.ts";
+import type { ReleaseManifest } from "../../src/domain/release.ts";
+import { writeReleaseArchives } from "../../src/release/artifacts.ts";
+import { createReleaseManifest, packageIdentity } from "../../src/release/manifest.ts";
+import { verifyRelease } from "../../src/release/verify.ts";
 import { modelFixture } from "./model.ts";
 import { copyPlugin, eventually, fixture } from "./server.ts";
 
@@ -34,16 +39,6 @@ async function action(client: OpenCodeClient, sessionID: string, name: string, a
   }, 15_000);
 }
 
-async function release(root: string, source: string, name: string, version: string, marker?: string) {
-  const directory = join(root, name);
-  await cp(source, directory, { recursive: true });
-  const manifest = JSON.parse(await readFile(join(directory, "package.json"), "utf8"));
-  manifest.version = version;
-  await writeFile(join(directory, "package.json"), JSON.stringify(manifest, null, 2));
-  if (marker) await writeFile(join(directory, "RELEASE"), marker);
-  return directory;
-}
-
 async function releasedRevision(root: string, source: string, ref: string, name: string) {
   const directory = join(root, name);
   await mkdir(directory, { recursive: true });
@@ -53,7 +48,70 @@ async function releasedRevision(root: string, source: string, ref: string, name:
   return directory;
 }
 
-test("guarded upgrade and rollback preserve a held validation run between released revisions", { timeout: 150_000 }, async (t) => {
+async function setVersion(repo: string, version: string, marker: string) {
+  const pkg = JSON.parse(await readFile(join(repo, "package.json"), "utf8"));
+  pkg.version = version;
+  await writeFile(join(repo, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
+  const lock = JSON.parse(await readFile(join(repo, "package-lock.json"), "utf8"));
+  lock.version = version;
+  lock.packages[""].version = version;
+  await writeFile(join(repo, "package-lock.json"), `${JSON.stringify(lock, null, 2)}\n`);
+  await writeFile(join(repo, "RELEASE"), marker);
+}
+
+async function releaseRepository(root: string, plugin: string, gitAt: (repo: string, ...args: string[]) => string) {
+  const repo = join(root, "release-repo");
+  await mkdir(join(repo, ".opencode", "plugins"), { recursive: true });
+  await Promise.all([
+    cp(join(plugin, "src"), join(repo, "src"), { recursive: true }),
+    cp(join(plugin, ".opencode", "plugins", "firstmate.ts"), join(repo, ".opencode", "plugins", "firstmate.ts")),
+    cp(join(process.cwd(), "docs"), join(repo, "docs"), { recursive: true }),
+    cp(join(process.cwd(), "README.md"), join(repo, "README.md")),
+    cp(join(process.cwd(), "package.json"), join(repo, "package.json")),
+    cp(join(process.cwd(), "package-lock.json"), join(repo, "package-lock.json")),
+  ]);
+  const git = (...args: string[]) => gitAt(repo, ...args);
+  git("init", "-b", "main");
+  await setVersion(repo, "0.1.0", "released revision A\n");
+  git("add", "-A");
+  git("commit", "-m", "release: 0.1.0 fixture");
+  git("tag", "v0.1.0");
+  await setVersion(repo, "0.2.0", "released revision B\n");
+  git("add", "-A");
+  git("commit", "-m", "release: 0.2.0 fixture");
+  git("tag", "v0.2.0");
+  return repo;
+}
+
+interface Custody {
+  head: string;
+  worktree: string;
+  status: string;
+  branch: string;
+  base: string;
+  run?: { id: string; head: string; status: string; branch: string; submittedHead?: string; pushedHead?: string };
+  gate?: unknown;
+}
+
+interface DecisionView {
+  id: string;
+  state: string;
+  authority?: string;
+  operation: unknown;
+  error?: string;
+}
+
+function decisionView(entry: DecisionView) {
+  return {
+    id: entry.id,
+    state: entry.state,
+    authority: entry.authority,
+    operation: entry.operation,
+    error: entry.error,
+  };
+}
+
+test("release-to-release drain, resume, and rollback preserve complete custody", { timeout: 180_000 }, async (t) => {
   const lab = await fixture();
   const provider = await modelFixture();
   let server: Awaited<ReturnType<typeof lab.start>> | undefined;
@@ -64,12 +122,33 @@ test("guarded upgrade and rollback preserve a held validation run between releas
   const source = await copyPlugin(lab.root);
   const fromRef = process.env.FIRSTMATE_UPGRADE_FROM;
   const toRef = process.env.FIRSTMATE_UPGRADE_TO;
-  const releaseA = fromRef
-    ? await releasedRevision(lab.root, process.cwd(), fromRef, "release-a")
-    : await release(lab.root, source, "release-a", "0.1.0", "released revision A\n");
-  const releaseB = toRef
-    ? await releasedRevision(lab.root, process.cwd(), toRef, "release-b")
-    : await release(lab.root, source, "release-b", "0.2.0", "released revision B\n");
+  const releaseRepo = fromRef || toRef ? process.cwd() : await releaseRepository(lab.root, source, lab.gitAt);
+  if (!fromRef && !toRef) await symlink(join(source, "node_modules"), join(releaseRepo, "node_modules"), "dir");
+  const sourceRef = fromRef ?? "v0.1.0";
+  const targetRef = toRef ?? "v0.2.0";
+  const releaseA = await releasedRevision(lab.root, releaseRepo, sourceRef, "release-a");
+  const releaseB = await releasedRevision(lab.root, releaseRepo, targetRef, "release-b");
+  const artifactRoot = join(lab.root, "release-artifacts");
+  const sourceIdentity = await packageIdentity(releaseRepo, sourceRef);
+  const targetIdentity = await packageIdentity(releaseRepo, targetRef);
+  const sourceArtifacts = join(artifactRoot, sourceIdentity.version);
+  const targetArtifacts = join(artifactRoot, targetIdentity.version);
+  await writeReleaseArchives(releaseRepo, sourceIdentity.name, sourceIdentity.version, sourceRef, sourceArtifacts);
+  await writeReleaseArchives(releaseRepo, targetIdentity.name, targetIdentity.version, targetRef, targetArtifacts);
+  const sourceManifest: ReleaseManifest = await createReleaseManifest({
+    repo: releaseRepo, tag: sourceRef, artifactDirectory: sourceArtifacts,
+  });
+  const targetManifest: ReleaseManifest = await createReleaseManifest({
+    repo: releaseRepo, tag: targetRef, artifactDirectory: targetArtifacts,
+  });
+  const verifiedSource = await verifyRelease({ repo: releaseRepo, manifest: sourceManifest, artifactDirectory: sourceArtifacts });
+  const verifiedTarget = await verifyRelease({ repo: releaseRepo, manifest: targetManifest, artifactDirectory: targetArtifacts });
+  const upgradeReceipt = checkReleaseCompatibility({
+    source: verifiedSource, target: verifiedTarget, direction: "upgrade", opencode: "2.4.5", node: process.version,
+  });
+  const rollbackReceipt = checkReleaseCompatibility({
+    source: verifiedTarget, target: verifiedSource, direction: "rollback", opencode: "2.4.5", node: process.version,
+  });
   const bin = join(lab.root, "bin");
   const pipelineState = join(lab.root, "pipeline.json");
   await mkdir(bin);
@@ -135,10 +214,55 @@ if (args[1] === "status") {
     assert.equal(decision.state, expected, JSON.stringify(decision));
     return decision;
   };
-  const supervised = async () => {
+  const schedule = async () => {
     const sessions = await client.session.list({ directory: neutral });
     const supervisor = sessions.data.find(({ title }) => title === "Firstmate supervision");
-    return supervisor ? (await client.experimental.automation.list({ sessionID: supervisor.id })).length : 0;
+    if (!supervisor) return { session: false, automations: [] as unknown[] };
+    const automations = await client.experimental.automation.list({ sessionID: supervisor.id }) as unknown as {
+      name: string; trigger: unknown; action: unknown;
+    }[];
+    return {
+      session: true,
+      automations: automations.map(({ name, trigger, action }) => ({ name, trigger, action }))
+        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+    };
+  };
+  const decisions = async () => {
+    const ahoy = await call("fleet_ahoy") as { open: DecisionView[]; recent: DecisionView[] };
+    return {
+      open: ahoy.open.map(decisionView),
+      recent: ahoy.recent.map(decisionView),
+    };
+  };
+  const custody = async (): Promise<Custody> => {
+    const state = await call("fleet_status", { id: taskID }) as {
+      head: string; worktree: string; status: string; branch: string; base: string;
+      pipeline?: { id: string; head: string; status: string; branch: string; submittedHead?: string; pushedHead?: string };
+      validationDrive?: { update?: { gate?: unknown } };
+    };
+    return {
+      head: state.head,
+      worktree: state.worktree,
+      status: state.status,
+      branch: state.branch,
+      base: state.base,
+      run: state.pipeline ? {
+        id: state.pipeline.id,
+        head: state.pipeline.head,
+        status: state.pipeline.status,
+        branch: state.pipeline.branch,
+        submittedHead: state.pipeline.submittedHead,
+        pushedHead: state.pipeline.pushedHead,
+      } : undefined,
+      gate: state.validationDrive?.update?.gate,
+    };
+  };
+  const snapshot = async () => ({ custody: await custody(), decisions: await decisions(), schedule: await schedule() });
+  const assertDecisionsPreserved = (after: Awaited<ReturnType<typeof decisions>>, before: Awaited<ReturnType<typeof decisions>>) => {
+    assert.deepEqual(after.open, before.open);
+    for (const decision of before.recent) {
+      assert.deepEqual(after.recent.find(({ id }) => id === decision.id), decision, `decision ${decision.id} changed`);
+    }
   };
   await approve(await call("fleet_project", {
     key: "app", root: lab.repo, base: "main", capacity: 1, mode: "no-mistakes", forge: "github",
@@ -148,65 +272,104 @@ if (args[1] === "status") {
     project: "app", slug: "upgrade-held", kind: "ship", intent: "FIRSTMATE_FLEET_SHIP",
     authority: "Operator authorized the held-validation upgrade fixture.",
   });
-  await call("fleet_dispatch", { id: task.id });
+  const taskID = String(task.id);
+  await call("fleet_dispatch", { id: taskID });
   const ready = await eventually(async () => {
-    const state = await call("fleet_status", { id: task.id });
+    const state = await call("fleet_status", { id: taskID });
     assert.equal(state.status, "complete", JSON.stringify(state));
     return state;
   }, 25_000);
-  await approve(await call("fleet_validate", { id: task.id, head: ready.head }));
+  await approve(await call("fleet_validate", { id: taskID, head: ready.head }));
   const held = await eventually(async () => {
-    const state = await call("fleet_status", { id: task.id });
+    const state = await call("fleet_status", { id: taskID });
     const drive = state.validationDrive as { update?: { gate?: { step: string; findings: { id: string }[] } } } | undefined;
     assert.equal(drive?.update?.gate?.step, "review", JSON.stringify(state));
     return state;
   });
   const heldRun = (held.pipeline as { id: string }).id;
-  const custody = async () => {
-    const state = await call("fleet_status", { id: task.id }) as {
-      head: string; worktree: string; status: string;
-      pipeline: { id: string; head: string };
-      validationDrive: { update?: { gate?: { step: string; findings: { id: string }[] } } };
-    };
-    return { head: state.head, worktree: state.worktree, status: state.status,
-      run: state.pipeline.id, gate: state.validationDrive.update?.gate };
+  const before = await snapshot();
+  assert.equal(before.custody.run?.id, heldRun);
+  assert.deepEqual((before.custody.gate as { findings: { id: string }[] }).findings.map(({ id }) => id), ["held"]);
+  assert.equal(before.schedule.automations.length, 1);
+
+  const steps: { name: string; snapshot: Awaited<ReturnType<typeof snapshot>>; mismatches?: string[] }[] = [];
+  const record = async (name: string, mismatches?: string[]) => {
+    const current = await snapshot();
+    assert.deepEqual(current.custody, before.custody, `${name} changed custody`);
+    assertDecisionsPreserved(current.decisions, before.decisions);
+    steps.push({ name, snapshot: current, mismatches });
+    return current;
   };
-  const before = await custody();
-  assert.equal(before.run, heldRun);
-  assert.equal(before.gate?.findings[0]?.id, "held");
-  assert.equal(await supervised(), 1);
 
-  await approve(await call("fleet_upgrade_drain"));
-  assert.equal(await supervised(), 0);
-  assert.match(String((await call("fleet_dispatch", { id: task.id })).failure), /drained/);
+  const drainA = await call("fleet_upgrade_drain");
+  await approve(drainA);
+  const drainedA = await record("release-a-drained");
+  assert.equal(drainedA.schedule.automations.length, 0);
+  assert.match(String((await call("fleet_dispatch", { id: taskID })).failure), /drained/);
   client = await restart(releaseB);
-  assert.equal(await supervised(), 0, "a drained release schedules nothing");
+  const swappedB = await record("release-b-swapped");
+  assert.equal(swappedB.schedule.automations.length, 0, "a drained release schedules nothing");
   const upgraded = await call("fleet_upgrade_resume");
-  assert.deepEqual((upgraded.operation as { mismatches: string[] }).mismatches, []);
+  const upgradeMismatches = (upgraded.operation as { mismatches: string[] }).mismatches;
+  assert.deepEqual(upgradeMismatches, []);
   await approve(upgraded);
-  assert.equal(await supervised(), 1);
-  assert.deepEqual(await custody(), before, "the upgrade kept the exact held gate, head and worktree");
+  const resumedB = await record("release-b-resumed", upgradeMismatches);
+  assert.deepEqual(resumedB.schedule.automations, before.schedule.automations);
 
-  await approve(await call("fleet_upgrade_drain"));
+  const drainB = await call("fleet_upgrade_drain");
+  await approve(drainB);
+  const drainedB = await record("release-b-drained");
+  assert.equal(drainedB.schedule.automations.length, 0);
   client = await restart(releaseA);
+  const swappedA = await record("release-a-rollback-swapped");
+  assert.equal(swappedA.schedule.automations.length, 0);
   const rolledBack = await call("fleet_upgrade_resume");
-  assert.deepEqual((rolledBack.operation as { mismatches: string[] }).mismatches, []);
+  const rollbackMismatches = (rolledBack.operation as { mismatches: string[] }).mismatches;
+  assert.deepEqual(rollbackMismatches, []);
   await approve(rolledBack);
-  assert.equal(await supervised(), 1);
-  assert.deepEqual(await custody(), before, "rollback restored the same validation custody");
+  const resumedA = await record("release-a-resumed", rollbackMismatches);
+  assert.deepEqual(resumedA.schedule.automations, before.schedule.automations);
   const ahoy = await call("fleet_ahoy") as { open: unknown[] };
   assert.deepEqual(ahoy.open, [], "rollback left no unexpected native decision open");
 
-  await approve(await call("fleet_validate_answer", { id: task.id, action: "approve" }));
+  await approve(await call("fleet_validate_answer", { id: taskID, action: "approve" }));
   await eventually(async () => {
-    const state = await call("fleet_status", { id: task.id }) as {
+    const state = await call("fleet_status", { id: taskID }) as {
       validationDrive: { update?: { outcome?: string } };
     };
     assert.equal(state.validationDrive.update?.outcome, "failed");
   });
-  await approve(await call("fleet_validate_release", { id: task.id }));
-  const released = await call("fleet_status", { id: task.id }) as { validationDrive?: unknown };
+  await approve(await call("fleet_validate_release", { id: taskID }));
+  const released = await call("fleet_status", { id: taskID }) as { validationDrive?: unknown };
   assert.equal(released.validationDrive, undefined);
-  t.diagnostic(JSON.stringify({ releases: [fromRef ?? "0.1.0 fixture", toRef ?? "0.2.0 fixture"], held: before, upgradeMismatches: [], rollbackMismatches: [],
-    supervisionAfterRollback: 1, openDecisions: 0, releaseAfterTerminalGate: true }));
+  const evidence = {
+    schema: "firstmate-oc2-release-adoption/v1",
+    releases: { source: sourceManifest, target: targetManifest },
+    compatibility: { upgrade: upgradeReceipt, rollback: rollbackReceipt },
+    steps,
+    mismatches: { upgrade: upgradeMismatches, rollback: rollbackMismatches },
+    custodyPreserved: true,
+    decisionsPreserved: true,
+    schedulePreserved: true,
+    openDecisions: 0,
+    releaseAfterTerminalGate: true,
+  };
+  const evidencePath = process.env.FIRSTMATE_RELEASE_EVIDENCE;
+  if (evidencePath) {
+    await mkdir(dirname(evidencePath), { recursive: true });
+    await writeFile(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`);
+    const stem = basename(evidencePath, ".json");
+    await writeFile(join(dirname(evidencePath), `${stem}-release-a.manifest.json`), serializeReleaseManifest(sourceManifest));
+    await writeFile(join(dirname(evidencePath), `${stem}-release-b.manifest.json`), serializeReleaseManifest(targetManifest));
+  }
+  t.diagnostic(JSON.stringify({
+    releases: [sourceManifest.tag, targetManifest.tag],
+    held: before.custody,
+    steps: steps.map(({ name, mismatches }) => ({ name, mismatches })),
+    upgradeMismatches,
+    rollbackMismatches,
+    supervisionAfterRollback: resumedA.schedule.automations.length,
+    openDecisions: 0,
+    releaseAfterTerminalGate: true,
+  }));
 });

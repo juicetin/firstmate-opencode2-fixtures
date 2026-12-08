@@ -78,3 +78,5 @@ Because `gh-axi` flattens a rules 403, a raw `gh api` read classifies only the p
 GitHub's synchronous endpoint does not bind the base in that request, so the adapter rereads the base and review before submission and confirms the result afterward.
 The no-mistakes adapter uses its existing AXI CLI, stores exact gates and outcomes, and reattaches to the daemon after an interrupted drive.
 These external adapters do not introduce a fleet polling service.
+`src/domain/release.ts` owns the deterministic manifest schema and explicit upgrade/rollback policy, while `src/release/` builds and verifies tagged artifacts.
+Release adoption reuses the fleet maintenance decisions and never writes release metadata into live fleet storage.

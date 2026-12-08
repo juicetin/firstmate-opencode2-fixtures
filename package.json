@@ -10,7 +10,12 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/unit/*.test.ts",
-    "test:integration": "node --test tests/integration/*.test.ts"
+    "test:integration": "node --test tests/integration/*.test.ts",
+    "test:release": "node --test tests/integration/upgrade.test.ts",
+    "release:pack": "node src/release/cli.ts pack",
+    "release:manifest": "node src/release/cli.ts manifest",
+    "release:verify": "node src/release/cli.ts verify",
+    "release:check": "node src/release/cli.ts check"
   },
   "dependencies": {
     "@opencode/client": "2.4.5",

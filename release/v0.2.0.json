@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "package": "firstmate-opencode2",
+  "version": "0.2.0",
+  "tag": "v0.2.0",
+  "commit": "479df16fb11278b25caa2d82a1b435b2ea2de1ae",
+  "tree": "65dba39ffcf1f6aa166baef5e6aecc4c68f61075",
+  "changelog": [
+    {
+      "commit": "829c3c2af8567a7232ef814b5300975483d00c54",
+      "subject": "feat(fleet): complete operator parity evidence and stow tiers"
+    },
+    {
+      "commit": "c44296d0a1c9d32bf6fcafe1385300029bbd6b39",
+      "subject": "no-mistakes(review): test: make live integration test SSH key and NM_HOME paths portable"
+    },
+    {
+      "commit": "479df16fb11278b25caa2d82a1b435b2ea2de1ae",
+      "subject": "no-mistakes(document): docs: document portable SSH/NM_HOME env overrides for live tests"
+    }
+  ],
+  "artifacts": [
+    {
+      "name": "firstmate-opencode2-0.2.0-runtime.tar",
+      "bytes": 419840,
+      "sha256": "67e8c4e1f71f86218414efc9a18272a785b7c50037de143362f715d10cef49b3"
+    },
+    {
+      "name": "firstmate-opencode2-0.2.0-source.tar",
+      "bytes": 624640,
+      "sha256": "4af598c6db76054e23b4b77f01fe82bad1a214aecc9be167eab29597363996ae"
+    }
+  ]
+}
