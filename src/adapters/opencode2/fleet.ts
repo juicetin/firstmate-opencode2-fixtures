@@ -10,6 +10,7 @@ import type { Project, ProjectPolicy } from "../../domain/fleet-records.ts";
 import { Workers } from "../../domain/workers.ts";
 import { command, exitCode, git } from "./git.ts";
 import { drivePipeline, inspectPipeline } from "./pipeline.ts";
+import { readQuotaSnapshot } from "./quota.ts";
 import { OpenCode2Runtime } from "./runtime.ts";
 import { OpenCode2Storage, OpenCodeRecords, openCodeSerial } from "./storage.ts";
 import { OpenCode2Worktrees } from "./worktrees.ts";
@@ -265,6 +266,7 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
       };
       return new Workers(scope, runtime, new OpenCode2Worktrees(ctx, scope, () => runtime.client()), store, openCodeSerial, fleet);
     },
+    quota: (selection) => readQuotaSnapshot(directory, selection),
     async pipeline(worker, run) {
       const observed = await inspectPipeline(worker, run);
       if (!observed) throw new Error("The requested validation run was not found.");

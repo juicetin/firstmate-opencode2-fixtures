@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { OpenCodeClient, SessionMessageInfo } from "@opencode/client";
 import { modelFixture } from "./model.ts";
 import { copyPlugin, eventually, fixture } from "./server.ts";
-const model = { providerID: "fixture", id: "fixture" };
+const model = { providerID: "codex", id: "fixture" };
 
 function texts(messages: SessionMessageInfo[]) {
   return messages.flatMap((message) => message.type === "assistant"
@@ -64,10 +64,10 @@ export default {
   const configFile = join(config, "opencode.json");
   await writeFile(configFile, JSON.stringify({
     plugins: [plugin],
-    model: "fixture/fixture",
+    model: "codex/fixture",
     experimental: { subagent_depth: 2 },
     providers: {
-      fixture: {
+      codex: {
         name: "Local scripted fixture", env: ["FIRSTMATE_TEST_MODEL_KEY"],
         package: "@opencode/ai/providers/openai-compatible",
         settings: { baseURL: provider.baseURL },
@@ -92,7 +92,7 @@ export default {
     }
     const started = Date.now();
     const a = await action(client, liaison.id, "worker_spawn", {
-      task: "FIRSTMATE_BACKGROUND_SHELL", branch_slug: "alpha", base_branch: "main", model: "fixture/fixture",
+      task: "FIRSTMATE_BACKGROUND_SHELL", branch_slug: "alpha", base_branch: "main", model: "codex/fixture",
     });
     assert.equal(a.status, "running", JSON.stringify(a));
     const liaisonTools = provider.observations.find(({ tools }) => tools.includes("worker_spawn"))?.tools;

@@ -3,13 +3,16 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { OpenCode2Runtime } from "../../src/adapters/opencode2/runtime.ts";
 import { Fleet } from "../../src/domain/fleet.ts";
+import type { Platform } from "../../src/domain/fleet.ts";
 import type { PipelineRun, Project, Records, Task, TaskInput } from "../../src/domain/fleet-records.ts";
 import { noteCost } from "../../src/domain/memory.ts";
 import { createMergeHandoffEvidence, MERGE_QUEUE_BLOCKER } from "../../src/domain/merge-handoff.ts";
 import type { WorkerRecord } from "../../src/domain/record.ts";
 import { Serial } from "../../src/domain/serial.ts";
 import { Workers } from "../../src/domain/workers.ts";
-import type { AgentRuntime, SessionState } from "../../src/ports/agent-runtime.ts";
+import type { AgentRuntime, ModelSelection, SessionState } from "../../src/ports/agent-runtime.ts";
+import { assertAdmissionMatchesEvidence } from "../../src/domain/usage.ts";
+import type { QuotaSnapshot, UsageAdmission } from "../../src/domain/usage.ts";
 import type { StateStore } from "../../src/ports/state-store.ts";
 import { ReviewMismatchError } from "../../src/ports/workspace-provider.ts";
 import type { ForgeReview, LandingReceipt, WorkspaceProvider, WorkspaceState } from "../../src/ports/workspace-provider.ts";
@@ -25,6 +28,68 @@ type TaskDetail = {
 
 async function taskDetail(fleet: Fleet, id: string) {
   return await fleet.status(parentID, id) as unknown as TaskDetail;
+}
+
+function healthyQuota(selection: ModelSelection): QuotaSnapshot {
+  return {
+    source: "fixture",
+    observedAt: Date.now(),
+    providers: [{
+      provider: selection.providerID,
+      state: { status: "fresh", stale: false },
+      windows: [{ id: "weekly", label: "week", kind: "weekly", percentRemaining: 75 }],
+      quotaSemantics: {
+        status: "known",
+        effectiveAvailability: [{
+          scope: "all_models", status: "known", effectivePercentRemaining: 75,
+          boundedBy: ["weekly"], limitingWindowIds: ["weekly"],
+        }],
+      },
+    }],
+    uncertainty: [],
+  };
+}
+
+function quotaAt(selection: ModelSelection, percentRemaining: number): QuotaSnapshot {
+  const snapshot = healthyQuota(selection);
+  const entry = snapshot.providers[0]!;
+  entry.windows![0]!.percentRemaining = percentRemaining;
+  entry.quotaSemantics!.effectiveAvailability![0]!.effectivePercentRemaining = percentRemaining;
+  return snapshot;
+}
+
+function unknownQuota(selection: ModelSelection): QuotaSnapshot {
+  return {
+    source: "fixture",
+    observedAt: Date.now(),
+    providers: [{
+      provider: selection.providerID,
+      state: { status: "fresh", stale: false },
+      quotaSemantics: {
+        status: "known",
+        effectiveAvailability: [{
+          scope: "all_models", status: "unknown", boundedBy: ["weekly"],
+          runway: { status: "unknown", unmeasurableWindowIds: ["weekly"] },
+        }],
+      },
+      windows: [{ id: "weekly", label: "week", kind: "weekly" }],
+    }],
+    uncertainty: [],
+  };
+}
+
+function unmeasurableQuota(selection: ModelSelection): QuotaSnapshot {
+  return {
+    source: "fixture",
+    observedAt: Date.now(),
+    providers: [{
+      provider: selection.providerID,
+      state: { status: "fresh", stale: false },
+      quotaSemantics: { status: "unknown", effectiveAvailability: [], unresolvedWindowIds: ["weekly"] },
+      windows: [{ id: "weekly", label: "week", kind: "weekly", percentRemaining: 50 }],
+    }],
+    uncertainty: [],
+  };
 }
 
 function harness(policy: Partial<Project> = {}, memory: { budget?: number; passHorizon?: boolean } = {}) {
@@ -49,7 +114,7 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
   };
   const project: Project = {
     key: "app", root: "/app", base: "main", capacity: 1, mode: "local-only", forge: "none", yolo: false,
-    projectID: "app-project", lineage: "lineage", ...policy,
+    model: { providerID: "codex", id: "fixture" }, projectID: "app-project", lineage: "lineage", ...policy,
   };
   data.set("projects/app", project);
   const base: SessionState = {
@@ -64,7 +129,7 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
     offline: false, run: undefined as PipelineRun | undefined, review: undefined as ForgeReview | undefined,
     published: undefined as LandingReceipt | undefined, passes: false, validated: [] as string[],
     moved: false, scheduled: true, unschedulable: false, rejected: 0, files: new Map<string, string>(),
-    artifacts: new Map<string, string>(),
+    artifacts: new Map<string, string>(), quota: undefined as QuotaSnapshot | undefined,
     messages: [] as { id: string; role: "user" | "assistant" | "compaction"; text: string; opaque?: boolean }[],
   };
   const runtime: AgentRuntime = {
@@ -122,12 +187,13 @@ function harness(policy: Partial<Project> = {}, memory: { budget?: number; passH
   const serial = new Serial();
   const answers = new Map<string, "approve" | "decline" | { feedback: string }>();
   let fleet: Fleet;
-  const platform = {
+  const platform: Platform = {
     async lineage() { return project.lineage; },
     async project() { return project; },
     async clone() {},
     async form(decision: { id: string }) { return answers.get(decision.id) ?? "pending"; },
     workers: () => new Workers({ projectID: project.projectID, repoRoot: project.root }, runtime, workspaces, store, serial, fleet),
+    async quota(selection: ModelSelection) { return state.quota ?? healthyQuota(selection); },
     async pipeline() { return state.run!; },
     async latestRun() { return state.run; },
     async drivePipeline() { throw new Error("no-mistakes is not initialized"); },
@@ -1182,4 +1248,68 @@ test("an unattested scout report does not satisfy a dependent task", async () =>
   await lab.fleet.captainComplete(parentID, scout, { none: true });
   const dispatched = await lab.fleet.dispatch(parentID, dependent.id) as { status: string };
   assert.equal(dispatched.status, "running", "explicit empty attestation completes the report");
+});
+
+test("usage admission dispatches low quota with the exact selection and keeps its rationale after restart", async () => {
+  const lab = harness();
+  const selection = { providerID: "codex", id: "fixture", variant: "high" };
+  lab.state.quota = quotaAt(selection, 10);
+  const task = await lab.intake({ model: selection });
+  const result = await lab.fleet.dispatch(parentID, task.id) as { status: string; admission: UsageAdmission };
+  assert.equal(result.status, "running");
+  assert.equal(result.admission.outcome, "low");
+  assert.equal(result.admission.decision, "dispatch");
+  assert.deepEqual(
+    { provider: result.admission.provider, model: result.admission.model, variant: result.admission.variant },
+    { provider: selection.providerID, model: selection.id, variant: selection.variant },
+  );
+  assert.deepEqual(lab.rows.get(task.id)!.model, selection);
+  assert.match(result.admission.rationale, /low-quota warning/);
+
+  const after = await lab.restart().status(parentID, task.id) as { admission?: UsageAdmission };
+  assert.equal(after.admission!.outcome, "low");
+  assert.equal(after.admission!.rationale, result.admission.rationale);
+  assert.deepEqual(after.admission!.quota, result.admission.quota);
+});
+
+test("usage admission holds exhausted, unknown, and unmeasurable quota without a worker or healthy claim", async () => {
+  const selection = { providerID: "codex", id: "fixture", variant: "high" };
+  for (const [name, quota, outcome] of [
+    ["exhausted", quotaAt(selection, 0), "exhausted"],
+    ["unknown", unknownQuota(selection), "unknown"],
+    ["unmeasurable", unmeasurableQuota(selection), "unmeasurable"],
+  ] as const) {
+    const lab = harness();
+    lab.state.quota = quota;
+    const task = await lab.intake({ model: selection });
+    const result = await lab.fleet.dispatch(parentID, task.id) as { id: string; status: string; reason: string; admission: UsageAdmission };
+    assert.equal(result.status, "held", name);
+    assert.equal(result.admission.outcome, outcome, name);
+    assert.equal(result.admission.decision, "hold", name);
+    assert.notEqual(result.admission.outcome, "healthy", name);
+    if (outcome !== "exhausted") assert.ok(result.admission.uncertainty.length > 0, `${name} retains its uncertainty`);
+    assert.match(result.reason, new RegExp(outcome === "exhausted" ? "Hold" : outcome, "i"), name);
+    assert.equal(lab.rows.has(task.id), false, `${name} creates no worker`);
+    assert.equal((lab.data.get(`tasks/${task.id}`) as Task).dispatchRequested, undefined, `${name} does not mark dispatch requested`);
+    const status = await lab.fleet.status(parentID, task.id) as { status: string; admission?: UsageAdmission };
+    assert.equal(status.status, "held", name);
+    assert.equal(status.admission!.outcome, outcome, name);
+    assert.equal(status.admission!.rationale, result.admission.rationale, name);
+    const after = await lab.restart().status(parentID, task.id) as { admission?: UsageAdmission };
+    assert.equal(after.admission!.rationale, result.admission.rationale, `${name} survives restart`);
+  }
+});
+
+test("an unknown quota cannot be recorded as healthy", async () => {
+  const selection = { providerID: "codex", id: "fixture" };
+  const lab = harness();
+  lab.state.quota = unknownQuota(selection);
+  const task = await lab.intake({ model: selection });
+  const result = await lab.fleet.dispatch(parentID, task.id) as { admission: UsageAdmission };
+  assert.equal(result.admission.outcome, "unknown");
+  assert.throws(
+    () => assertAdmissionMatchesEvidence({ ...result.admission, outcome: "healthy", decision: "dispatch" }),
+    /does not match its quota evidence/,
+  );
+  assert.equal((await lab.fleet.status(parentID, task.id) as { status: string }).status, "held");
 });

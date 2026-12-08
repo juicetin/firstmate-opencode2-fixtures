@@ -11,7 +11,7 @@ import type { OpenCodeClient } from "@opencode/client";
 import { modelFixture } from "./model.ts";
 import { copyPlugin, eventually, fixture } from "./server.ts";
 
-const model = { providerID: "fixture", id: "fixture" };
+const model = { providerID: "codex", id: "fixture" };
 const slug = process.env.FIRSTMATE_LIVE_GITHUB_REPO ?? "juicetin/firstmate-opencode2-fixtures";
 const origin = process.env.FIRSTMATE_LIVE_GITHUB_ORIGIN ?? `git@github.com:${slug}.git`;
 const live = process.env.FIRSTMATE_LIVE_POLICY === "1";
@@ -105,9 +105,9 @@ test("live GitHub required-check and merge-queue boundaries stay explicit", {
   const configFile = join(configDir, "opencode.json");
   await writeFile(configFile, JSON.stringify({
     plugins: [{ package: plugin, options: { fleet_directory: neutral, fleet_liaison_id: parentID } }],
-    model: "fixture/fixture",
+    model: "codex/fixture",
     providers: {
-      fixture: {
+      codex: {
         name: "Local scripted fixture", env: ["FIRSTMATE_TEST_MODEL_KEY"],
         package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: provider.baseURL },
         models: { fixture: { name: "Scripted fixture", capabilities: { tools: true }, limit: { context: 32768, output: 4096 } } },

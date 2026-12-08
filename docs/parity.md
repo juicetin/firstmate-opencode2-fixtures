@@ -14,7 +14,7 @@ An **implemented** item needs runnable evidence for the stated outcome.
 | Project policy | Implemented | The fleet run proves different project modes, capacity refusal and denial of local-only publication; `tests/unit/fleet.test.ts` covers the conditional mode and branch prefix. |
 | Intake and backlog | Implemented | The native run covers queue, hold, unblock, dispatch, report and delivery; unit tests cover dependencies on retired work and capacity release for a missing worker. An intake hold is not imported as a captain call. |
 | Captain holds and completion attestation | Implemented | `tests/unit/fleet.test.ts` covers hold/answer/release/reconcile/complete, invalid transitions, exact-answer and evidence separation, PR settlement, divergence, and no inferred legacy import. `tests/integration/fleet.test.ts` proves active calls, exact answers, and empty/non-empty attestations survive real service restarts and appear in status/Bearings. Reports, promotions, visual-review imports, and scout teardown require `fleet_captain_verify`; only an exact answer, evidence-backed reconciliation, or a declared forge event resolves a call. |
-| Model routing and quota choice | Implemented | The native run selects the project model and the unit test keeps a task's provider, model and variant; quota enforcement is dispositioned under Usage limits. |
+| Model routing and quota choice | Implemented | The native run selects the project model and the unit test keeps a task's provider, model and variant; dispatch records quota admission under Usage limits without changing the selection. |
 
 ## Execution and supervision
 
@@ -53,7 +53,7 @@ An **implemented** item needs runnable evidence for the stated outcome.
 | Relay | Dispositioned | Native OpenCode events do not supply a public mention identity, trust policy, or final-reply contract; keep the existing Relay connector. |
 | Voice | Dispositioned | OpenCode's experimental voice endpoint is separate from correlated Firstmate Relay voice requests; the pilot provides no spoken route. |
 | Alerts | Dispositioned | The pilot retains outcomes and essential wakes in the liaison; OpenCode's experimental push is not a verified replacement for away wedge alarms, so keep external alerting with its existing owner. |
-| Usage limits | Dispositioned | A native provider/model/variant chooses a route; the plugin neither switches the service's active credential nor enforces provider-specific allowance windows. |
+| Usage limits | Implemented | `fleet_dispatch` runs a read-only `quota-axi` preflight and retains the exact provider/model/variant, quota evidence, outcome, uncertainty, and a durable dispatch/hold rationale. Unit and integration fixture tests cover healthy, low, exhausted, unknown, and unmeasurable snapshots; low dispatches with a warning, while exhausted, unknown, and unmeasurable evidence holds. Unknown quota cannot be recorded as healthy and the rationale survives restart. Automatic account-array switching and credential mutation remain retired: account and credential changes are manual operator actions, and any future account-array requirement needs a separate task. |
 | Calm | Dispositioned | Quiet suppresses routine Firstmate notices; full client presentation controls for prompts, narration and child work stay with the client. |
 
 ## Follow-up objective
@@ -67,7 +67,7 @@ The migration boundary below remains authoritative.
 Run the plugin on OpenCode 2.4.5 with one neutral liaison and two independently registered Git repositories with different delivery policies.
 Exercise concurrent workers, scout report and promotion, a ship approval gate, exact-session steering, restart continuity, fleet status, landing, cleanup, and a readable record of both outcomes.
 Record dispatch admission, fleet status, steer admission, and event-to-notice latency under concurrent work.
-The full-parity acceptance run additionally exercises live direct-PR interruption, recovery, merge and remote cleanup; a real no-mistakes start, gate, restart resume, publication and merge; away expiry across restart and scheduled checks; Stow tiers, budget, decay and archive; annotatable review artifacts; and guarded upgrade and rollback with a held validation run.
+The full-parity acceptance run additionally exercises live direct-PR interruption, recovery, merge and remote cleanup; a real no-mistakes start, gate, restart resume, publication and merge; away expiry across restart and scheduled checks; Stow tiers, budget, decay and archive; annotatable review artifacts; guarded upgrade and rollback with a held validation run; and quota admission with healthy, low, exhausted, unknown, and unmeasurable fixture evidence.
 Keep the raw receipts with the acceptance record.
 Dispositions that keep work on the existing path mean this fleet is not a legacy replacement.
 The inventory and evidence must support a cutover before an existing Firstmate installation can switch.

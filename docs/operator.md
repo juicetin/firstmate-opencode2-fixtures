@@ -45,10 +45,37 @@ If registration changes delivery authority after a task was filed, record a new 
 Capture the operator's intent and scope, project, issue links, dependencies, and any model override before dispatch.
 `fleet_hold` parks a queued item; `fleet_unblock` releases that intake hold.
 A captain call is a different, durable record: use `fleet_captain_hold` and the completion gate below rather than treating an intake hold as a captain decision.
-`fleet_dispatch` enforces project capacity and dependencies and returns the exact child ID after admission.
+`fleet_dispatch` enforces project capacity, dependencies, and usage admission and returns the exact child ID after admission.
+
 On a `no-mistakes-prod-only` project, explicitly classify internal work to select `direct-PR`; product or unspecified work stays on `no-mistakes`.
 A weaker delivery mode or wider merge authority needs a reason and a native decision.
 Mark work sensitive when it needs attended landing.
+
+### Usage admission
+
+Every first dispatch reads quota evidence with `quota-axi --json --no-credential-refresh --provider <selected provider>`.
+The preflight is read-only: it does not refresh credentials, select an account, switch accounts, or mutate provider configuration.
+It records the exact selected provider, model, and optional variant; the provider evidence consulted; the outcome; any uncertainty; and a human-readable dispatch or hold rationale.
+Use `fleet_status` on the exact task to read that admission record after a restart.
+
+The admission policy is deliberately conservative:
+
+| Outcome | Decision | Meaning |
+| --- | --- | --- |
+| `healthy` | dispatch | Measured effective quota is above 20%. |
+| `low` | dispatch | Measured effective quota is above 0% and at most 20%; the rationale carries a low-quota warning. |
+| `exhausted` | hold | Measured effective quota is 0%; restore quota or choose another route manually. |
+| `unknown` | hold | The provider reports unknown or stale quota. Unknown quota is never recorded as healthy. |
+| `unmeasurable` | hold | No provider evidence is available, account identity is ambiguous, the selected model has no applicable availability, or quota cannot be derived. No healthy quota is assumed. |
+
+Admission never silently downgrades the selected model or variant and never substitutes another provider, account, or credential.
+Low quota remains a dispatch with a warning; exhausted, unknown, and unmeasurable quota hold before any base sync or worker creation.
+The held task remains queued with its rationale in `fleet_status`; correct the evidence or make the manual route change, then dispatch it again.
+
+Account and credential administration is a manual operator boundary.
+OC2 does not implement automatic account arrays, credential rotation, or fallback routing.
+If account arrays become necessary, they require a separate implementation task with its own authority and tests.
+Tests use deterministic `quota-axi` cache-format snapshots through `QUOTA_AXI_SNAPSHOT`; they never read live quota or credentials.
 
 Give `fleet_steer` the exact child ID, text, and a stable key for the message.
 Repeat the same key and bytes if admission was interrupted.

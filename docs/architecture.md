@@ -2,6 +2,7 @@
 
 Fleet mode binds a single root `liaison` session at a neutral location.
 `src/domain/fleet.ts` owns project policy, task intake, correlated forms, posture, and validation-run custody.
+`src/domain/usage.ts` classifies read-only quota evidence into dispatch or hold outcomes; `src/adapters/opencode2/quota.ts` is the only quota-axi reader.
 `src/domain/memory.ts` owns tier markers, decay, the startup budget and cold-archive curation.
 `src/review/artifact.ts` renders the standalone annotatable review artifact.
 It selects `Workers` using the exact authorized project's native ID and canonical checkout.
@@ -59,7 +60,9 @@ Avoid concurrent manual Git operations on the target checkout while landing.
 
 ## Fleet boundaries
 
-Fleet storage holds project bindings, queued tasks, approvals, feedback, tiered memory, cold-archive records, validation receipts, captain holds with exact answers and reconcile evidence, keyed status decisions, PR settlement declarations, and completion attestations; OpenCode owns the actual sessions and forms.
+Fleet storage holds project bindings, queued tasks, approvals, feedback, tiered memory, cold-archive records, validation receipts, captain holds with exact answers and reconcile evidence, keyed status decisions, PR settlement declarations, completion attestations, and usage-admission records; OpenCode owns the actual sessions and forms.
+A first dispatch consults `quota-axi` without credential refresh, records the exact selected provider/model/variant and the provider evidence, and holds exhausted, unknown, or unmeasurable quota before worker creation.
+Admission never changes the selected route or switches an account; healthy and low quota dispatch, with low carrying a warning.
 Stow reinforcement is a recorded operator assertion with independent evidence, not a side effect of reading memory.
 A completed sweep curates every registered scope under the one fleet budget and records the per-project cascade that a later worker prompt carries.
 An exact task ID doubles as its reserved native session ID.

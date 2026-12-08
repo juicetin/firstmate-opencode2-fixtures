@@ -8,7 +8,7 @@ import type { OpenCodeClient } from "@opencode/client";
 import { modelFixture } from "./model.ts";
 import { copyPlugin, eventually, fixture } from "./server.ts";
 
-const model = { providerID: "fixture", id: "fixture" };
+const model = { providerID: "codex", id: "fixture" };
 
 async function action(client: OpenCodeClient, sessionID: string, name: string, args: Record<string, unknown> = {}) {
   const prompt = await client.session.prompt({
@@ -46,9 +46,9 @@ test("an away grant survives restart but expires before a later scheduled check"
   const configFile = join(configDir, "opencode.json");
   await writeFile(configFile, JSON.stringify({
     plugins: [{ package: plugin, options: { fleet_directory: neutral, fleet_liaison_id: parentID } }],
-    model: "fixture/fixture",
+    model: "codex/fixture",
     providers: {
-      fixture: {
+      codex: {
         name: "Local scripted fixture", env: ["FIRSTMATE_TEST_MODEL_KEY"],
         package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: provider.baseURL },
         models: { fixture: { name: "Scripted fixture", capabilities: { tools: true }, limit: { context: 32768, output: 4096 } } },

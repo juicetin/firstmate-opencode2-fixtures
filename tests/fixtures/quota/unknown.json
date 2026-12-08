@@ -1,0 +1,32 @@
+{
+  "generatedAt": "2026-12-08T00:00:00.000Z",
+  "schemaVersion": 3,
+  "providers": [
+    {
+      "provider": "codex",
+      "label": "Codex fixture",
+      "source": "cache",
+      "plan": "fixture",
+      "windows": [
+        {
+          "id": "weekly",
+          "label": "week",
+          "kind": "weekly",
+          "resetText": "weekly",
+          "windowSeconds": 604800
+        }
+      ],
+      "state": {
+        "status": "fresh",
+        "stale": false,
+        "sourcesTried": ["cache"],
+        "refreshedAt": "2026-12-08T00:00:00.000Z"
+      },
+      "quotaSemantics": {
+        "effectiveAvailability": [
+          { "scope": "all_models", "status": "unknown" }
+        ]
+      }
+    }
+  ]
+}

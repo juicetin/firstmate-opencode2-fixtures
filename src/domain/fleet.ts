@@ -23,6 +23,8 @@ import type {
 import type { WorkerRecord } from "./record.ts";
 import type { Serial } from "./serial.ts";
 import type { Workers } from "./workers.ts";
+import { assertAdmissionMatchesEvidence, assessUsage, selectionOf } from "./usage.ts";
+import type { QuotaSnapshot, UsageAdmission } from "./usage.ts";
 
 type Operation =
   | { kind: "register"; policy: ProjectPolicy; clone?: string; observed?: string }
@@ -97,7 +99,7 @@ interface Validation {
   noticePending?: boolean;
 }
 
-interface Platform {
+export interface Platform {
   lineage(policy: ProjectPolicy): Promise<string>;
   project(policy: ProjectPolicy, rebind?: Project): Promise<Project>;
   clone(policy: ProjectPolicy, origin: string): Promise<void>;
@@ -107,6 +109,7 @@ interface Platform {
   readAnnotations(path: string): Promise<unknown>;
   supervision(active: boolean): Promise<void>;
   workers(project: Project): Workers;
+  quota(selection: NonNullable<Task["model"]>): Promise<QuotaSnapshot>;
   pipeline(worker: WorkerRecord, runID: string): Promise<PipelineRun>;
   latestRun(worker: WorkerRecord): Promise<PipelineRun | undefined>;
   drivePipeline(worker: WorkerRecord, drive: PipelineDrive): Promise<PipelineUpdate>;
@@ -117,6 +120,7 @@ function errorText(error: unknown) {
 }
 
 const taskKey = (id: string) => `tasks/${id}`;
+const admissionKey = (id: string) => `usage-admission/${id}`;
 const projectKey = (id: string) => `projects/${id}`;
 const decisionKey = (id: string) => `decisions/${id}`;
 const validationKey = (id: string) => `validation/${id}`;
@@ -663,16 +667,24 @@ export class Fleet {
         }));
         if (active.filter(Boolean).length >= registered.capacity) return { id, status: "queued", reason: "Project capacity" };
       }
+      let admission: UsageAdmission | undefined;
+      if (!existing) {
+        admission = await this.admit(task);
+        if (admission.decision === "hold") {
+          return { id, status: "held", reason: admission.rationale, admission };
+        }
+      }
       const workers = this.platform.workers(registered);
       if (!existing) await workers.syncBase(task.base);
       const evidence = task.promotedFrom ? await this.scoutEvidence(task.promotedFrom) : undefined;
       const memory = await this.projectMemory(project);
       if (!task.dispatchRequested) await this.saveTask({ ...task, dispatchRequested: true });
-      return workers.spawn(parentID, {
+      const spawned = await workers.spawn(parentID, {
         evidence, memory,
         task: task.intent, id, branchSlug: task.slug, baseBranch: task.base, branchPrefix: registered.branchPrefix, model: task.model,
         contract: { project, kind: task.kind, mode: task.mode, issues: task.issues },
       });
+      return admission ? { ...spawned, admission } : spawned;
     }));
   }
 
@@ -943,15 +955,16 @@ export class Fleet {
     await this.requireLiaison(parentID);
     if (id) {
       const task = await this.task(id);
-      const [worker, pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence, captainStatus, captainVerification] = await Promise.all([
+      const [worker, pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence, captainStatus, captainVerification, admission] = await Promise.all([
         this.workers.get(id), this.records.get<PipelineRun>(`pipeline/${id}`),
         this.records.get<Validation>(validationKey(id)), this.records.list(`feedback/${id}/`),
         this.records.list<MergeHandoff>(`merge-handoffs/${id}/`),
         this.records.list<ImportedMergeEvidence>(`merge-evidence/${id}/`),
         this.captainStatusRecord(id), this.captainVerifyResult(id),
+        this.records.get<UsageAdmission>(admissionKey(id)),
       ]);
       return {
-        ...this.taskView(task, worker, true), pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence,
+        ...this.taskView(task, worker, true, admission), pipeline, validationDrive, feedback, mergeHandoffs, mergeEvidence,
         captainStatus, captainVerification,
       };
     }
@@ -961,7 +974,10 @@ export class Fleet {
       this.records.list<Task>("tasks/", count + 1, cursor), this.records.list<Project>("projects/"), this.posture(),
       this.captainBoard(),
     ]);
-    const rows = await Promise.all(tasks.slice(0, count).map(async (task) => this.taskView(task, await this.workers.get(task.id))));
+    const rows = await Promise.all(tasks.slice(0, count).map(async (task) => {
+      const [worker, admission] = await Promise.all([this.workers.get(task.id), this.records.get<UsageAdmission>(admissionKey(task.id))]);
+      return this.taskView(task, worker, false, admission);
+    }));
     return {
       liaison: parentID, posture, maintenance: await this.records.get<Maintenance>("maintenance"), projects, total: cursor || tasks.length > count ? undefined : tasks.length,
       next: tasks.length > count ? rows.at(-1)?.id : undefined, tasks: rows, captain,
@@ -1768,7 +1784,7 @@ export class Fleet {
     return worker?.status === "cleaned" && !worker.retired;
   }
 
-  private taskView(task: Task, worker?: WorkerRecord, detail = false) {
+  private taskView(task: Task, worker?: WorkerRecord, detail = false, admission?: UsageAdmission) {
     const captain = task.captain;
     const last = captain?.resolutions.at(-1);
     const captainClosed = !!captain && !captain.active && !!last && captainCloseModes.has(last.mode);
@@ -1776,7 +1792,8 @@ export class Fleet {
     const status = captain?.active
       ? workerActive ? worker!.status : "captain-held"
       : captainClosed ? "done"
-      : task.report ? "reported" : worker?.retired ? "retired" : worker?.status ?? (task.hold ? "held" : task.dispatchRequested ? "dispatching" : "queued");
+      : task.report ? "reported" : worker?.retired ? "retired" : worker?.status ??
+        (task.hold ? "held" : task.dispatchRequested ? "dispatching" : admission?.decision === "hold" ? "held" : "queued");
     return {
       id: task.id, project: task.project, slug: task.slug, kind: task.kind, base: task.base, mode: task.mode, yolo: task.yolo,
       status,
@@ -1792,6 +1809,13 @@ export class Fleet {
       ...(detail ? {
         intent: task.intent, authority: task.authority, model: task.model, issues: task.issues, dependencies: task.dependencies,
         report: task.report?.text, evidence: worker?.completion?.workspace, validation: worker?.completion?.validation,
+        admission,
+      } : admission ? {
+        admission: {
+          provider: admission.provider, model: admission.model, variant: admission.variant,
+          outcome: admission.outcome, decision: admission.decision, rationale: admission.rationale,
+          uncertainty: admission.uncertainty, createdAt: admission.createdAt,
+        },
       } : {}),
     };
   }
@@ -1845,6 +1869,43 @@ export class Fleet {
   private async saveTask(task: Task) {
     await this.records.set(taskKey(task.id), task);
     return task;
+  }
+
+  private async admit(task: Task): Promise<UsageAdmission> {
+    const observedAt = Date.now();
+    let quota: QuotaSnapshot;
+    if (!task.model) {
+      quota = {
+        source: "none",
+        observedAt,
+        providers: [],
+        uncertainty: ["The task has no explicit provider/model/variant selection."],
+      };
+    } else {
+      try {
+        quota = await this.platform.quota(task.model);
+      } catch (error) {
+        quota = {
+          source: "quota-axi",
+          observedAt,
+          providers: [],
+          uncertainty: [`quota preflight failed: ${errorText(error)}`],
+        };
+      }
+    }
+    const selection = selectionOf(task.model);
+    const assessed = assessUsage(quota, selection);
+    const admission: UsageAdmission = {
+      schemaVersion: 1,
+      taskID: task.id,
+      ...selection,
+      quota,
+      ...assessed,
+      createdAt: observedAt,
+    };
+    assertAdmissionMatchesEvidence(admission);
+    await this.records.set(admissionKey(task.id), admission);
+    return admission;
   }
 
   private async apply(operation: Operation, decisionID: string) {

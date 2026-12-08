@@ -1,0 +1,40 @@
+{
+  "generatedAt": "2026-12-08T00:00:00.000Z",
+  "schemaVersion": 3,
+  "providers": [
+    {
+      "provider": "openrouter",
+      "label": "OpenRouter fixture",
+      "source": "cache",
+      "plan": "fixture",
+      "windows": [
+        {
+          "id": "key-limit",
+          "label": "Key spend cap",
+          "kind": "credits",
+          "spentUsd": 0,
+          "limitUsd": 150,
+          "percentRemaining": 100,
+          "resetText": "daily"
+        }
+      ],
+      "credits": {
+        "remaining": 150,
+        "unlimited": false,
+        "unit": "usd"
+      },
+      "state": {
+        "status": "fresh",
+        "stale": false,
+        "sourcesTried": ["cache"],
+        "refreshedAt": "2026-12-08T00:00:00.000Z"
+      },
+      "quotaSemantics": {
+        "status": "known",
+        "effectiveAvailability": [
+          { "scope": "all_models", "status": "known" }
+        ]
+      }
+    }
+  ]
+}

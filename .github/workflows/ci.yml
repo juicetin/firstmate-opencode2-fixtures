@@ -21,4 +21,6 @@ jobs:
       - run: npm test
       - name: Install OpenCode 2.4.5
         run: npm install --global @opencode/cli@2.4.5
+      - name: Install quota-axi for deterministic quota snapshots
+        run: npm install --global quota-axi@0.1.59
       - run: npm run test:integration

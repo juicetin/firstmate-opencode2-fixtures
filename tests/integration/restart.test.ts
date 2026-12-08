@@ -16,9 +16,9 @@ test("a service restart during a background shell resumes the worker and wakes t
   const configFile = join(config, "opencode.json");
   await writeFile(configFile, JSON.stringify({
     plugins: [plugin],
-    model: "fixture/fixture",
+    model: "codex/fixture",
     providers: {
-      fixture: {
+      codex: {
         name: "Local scripted fixture", env: ["FIRSTMATE_TEST_MODEL_KEY"],
         package: "@opencode/ai/providers/openai-compatible",
         settings: { baseURL: provider.baseURL },
@@ -29,7 +29,7 @@ test("a service restart during a background shell resumes the worker and wakes t
   const environment = { FIRSTMATE_TEST_MODEL_KEY: "fixture-only", OPENCODE_CONFIG: configFile };
   server = await lab.start(environment);
   const location = { directory: lab.repo };
-  const liaison = await server.client.session.create({ location, agent: "liaison", model: { providerID: "fixture", id: "fixture" } });
+  const liaison = await server.client.session.create({ location, agent: "liaison", model: { providerID: "codex", id: "fixture" } });
   const loaded = () => eventually(async () => {
     const plugins = await server!.client.plugin.list({ location });
     assert.ok(plugins.data.some(({ id }) => id === "firstmate"));

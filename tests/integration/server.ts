@@ -38,12 +38,16 @@ export async function fixture() {
     GIT_AUTHOR_EMAIL: "firstmate@example.invalid",
     GIT_COMMITTER_NAME: "Firstmate Fixture",
     GIT_COMMITTER_EMAIL: "firstmate@example.invalid",
+    QUOTA_AXI_SNAPSHOT: "",
   };
   const gitAt = (directory: string, ...args: string[]) =>
     execFileSync("git", args, { cwd: directory, env, encoding: "utf8" }).trim();
   const git = (...args: string[]) => gitAt(repo, ...args);
   git("init", "-b", "main");
   git("commit", "--allow-empty", "-m", "Fixture base");
+  const quotaSnapshot = join(root, "quota-snapshot.json");
+  await cp(join(source, "tests", "fixtures", "quota", "healthy.json"), quotaSnapshot);
+  env.QUOTA_AXI_SNAPSHOT = quotaSnapshot;
 
   async function start(extraEnv?: Record<string, string>, directory = repo) {
     const location = relative(await realpath(root), await realpath(directory));
