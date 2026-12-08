@@ -19,6 +19,10 @@ export interface LandingPlan {
   baseHead: string;
   workerHead: string;
   resultHead: string;
+  /** GitHub repository the pull request targets (owner/repo). */
+  baseRepository?: string;
+  /** GitHub repository that receives the worker branch and owns the PR head (owner/repo). */
+  headRepository?: string;
   review?: { url: string; method: "merge" | "squash" | "rebase"; acknowledgedChanges?: boolean };
   previous?: LandingReceipt;
 }
@@ -26,6 +30,10 @@ export interface LandingPlan {
 export interface LandingReceipt {
   head: string;
   prURL?: string;
+  /** Exact repository that owns the published head, recorded for PR delivery. */
+  headRepository?: string;
+  /** Exact repository the pull request targets, recorded for PR delivery. */
+  baseRepository?: string;
 }
 
 export interface ForgeReview {
@@ -54,8 +62,9 @@ export class ReviewMismatchError extends Error {}
 export interface WorkspaceProvider {
   defaultBranch(): Promise<string | undefined>;
   baseHead(branch: string): Promise<string>;
-  create(slug: string, branch: string, baseHead: string): Promise<WorkspaceIdentity>;
-  find(slug: string, branch: string, baseHead: string): Promise<WorkspaceIdentity | undefined>;
+  /** taskID is required by repo-managed worktree roots, which use <root>/<task-id>. */
+  create(slug: string, branch: string, baseHead: string, taskID?: string): Promise<WorkspaceIdentity>;
+  find(slug: string, branch: string, baseHead: string, taskID?: string): Promise<WorkspaceIdentity | undefined>;
   identify?(directory: string): Promise<WorkspaceIdentity | undefined>;
   inspect(directory: string, baseHead: string): Promise<WorkspaceState | undefined>;
   plan(input: Omit<LandingPlan, "resultHead">): Promise<LandingPlan>;

@@ -8,6 +8,7 @@ import type {
   CaptainResolutionMode, CaptainStatusDecision, Mode, PipelineDrive, PipelineRun, PipelineUpdate, Posture, Project,
   ProjectPolicy, Records, Task, TaskInput,
 } from "./fleet-records.ts";
+import { validateProjectPolicy } from "./project-policy.ts";
 import { artifactID, renderReviewArtifact, validateAnnotationFile } from "../review/artifact.ts";
 import { budgetReport, curateMemory, memoryContext, normalizeNote, noteCost } from "./memory.ts";
 import type { ArchivedMemory, MemoryEvidence, MemoryNote, MemoryScope, MemoryTier } from "./memory.ts";
@@ -222,14 +223,14 @@ export class Fleet {
     await this.requireLiaison(parentID);
     if (!slug.test(policy.key) || policy.key.length > 64 || !Number.isInteger(policy.capacity) ||
       policy.capacity < 1 || policy.capacity > 100) throw new Error("Supply a project key and capacity from 1 to 100.");
-    if ((policy.forge === "none") !== (policy.mode === "local-only")) {
-      throw new Error("Local-only projects require forge none; publishing projects require an explicit forge.");
-    }
+    validateProjectPolicy(policy);
     if (policy.validation !== undefined && !policy.validation.trim()) throw new Error("The validation command is empty.");
     if (policy.branchPrefix && !/^(?:[a-zA-Z0-9_-]+\/)+$/.test(policy.branchPrefix)) {
       throw new Error("Branch prefix must be one or more Git ref components ending in a slash.");
     }
-    if (clone && clone !== policy.origin) throw new Error("Clone source must equal the recorded origin.");
+    const cloneOrigin = policy.origin ??
+      (policy.forge === "none" ? policy.remotes?.find((remote) => remote.name === "origin")?.url : undefined);
+    if (clone && clone !== cloneOrigin) throw new Error("Clone source must equal the recorded origin.");
     const observed = clone ? undefined : await this.platform.lineage(policy);
     return this.request(parentID, { kind: "register", policy, clone, observed });
   }
@@ -1849,6 +1850,8 @@ export class Fleet {
       createdAt: task.createdAt, hold: task.hold, sessionID: worker?.id, worktree: worker?.directory, head: worker?.lastObservedHead,
       branch: worker?.branch, updatedAt: worker?.updatedAt, outcome: worker?.completion?.outcome, wake: worker?.completion?.wake,
       landedHead: worker?.receipt?.head, cleanup: worker?.cleanup, prURL: worker?.publication?.receipt?.prURL,
+      headRepository: worker?.receipt?.headRepository ?? worker?.publication?.receipt?.headRepository,
+      baseRepository: worker?.receipt?.baseRepository ?? worker?.publication?.receipt?.baseRepository,
       error: worker?.error ?? task.error, promotedFrom: task.promotedFrom,
       captain: this.captainView(task),
       captainAttestation: task.captainAttestation

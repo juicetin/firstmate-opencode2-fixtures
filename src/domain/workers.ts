@@ -407,8 +407,8 @@ export class Workers {
 
   private async create(worker: WorkerRecord, recovering = false): Promise<WorkerRecord> {
     if (!worker.directory) {
-      const workspace = (recovering ? await this.workspaces.find(worker.slug, worker.branch, worker.baseHead) : undefined) ??
-        await this.workspaces.create(worker.slug, worker.branch, worker.baseHead);
+      const workspace = (recovering ? await this.workspaces.find(worker.slug, worker.branch, worker.baseHead, worker.id) : undefined) ??
+        await this.workspaces.create(worker.slug, worker.branch, worker.baseHead, worker.id);
       worker = await this.save(worker, { directory: workspace.directory });
     }
     const directory = worker.directory!;
@@ -776,7 +776,7 @@ export class Workers {
     if (["landing", "publishing", "cleaned"].includes(worker.status) || worker.receipt || worker.scoutRetiring) {
       throw new Error(`Retirement is unavailable while the worker is ${worker.status}.`);
     }
-    const directory = worker.directory ?? (await this.workspaces.find(worker.slug, worker.branch, worker.baseHead))?.directory;
+    const directory = worker.directory ?? (await this.workspaces.find(worker.slug, worker.branch, worker.baseHead, worker.id))?.directory;
     const session = await this.runtime.inspect(worker.id);
     if (session && (!this.matches({ ...worker, directory }, session) || session.busy || session.pending.length ||
       session.background.length)) {
@@ -847,6 +847,8 @@ export class Workers {
       clean: workspace?.clean, changedFiles: workspace?.changedFiles, commitCount: workspace?.commitCount,
       commits: workspace?.commits, validation: worker.completion?.validation, wake: worker.completion?.wake,
       landedHead: worker.receipt?.head, prURL: worker.receipt?.prURL ?? worker.publication?.receipt?.prURL,
+      headRepository: worker.receipt?.headRepository ?? worker.publication?.receipt?.headRepository,
+      baseRepository: worker.receipt?.baseRepository ?? worker.publication?.receipt?.baseRepository,
       cleanup: worker.cleanup, error: worker.error,
     };
   }

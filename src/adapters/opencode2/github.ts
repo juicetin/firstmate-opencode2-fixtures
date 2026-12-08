@@ -1,9 +1,46 @@
 import { decode } from "@toon-format/toon";
 import { Schema } from "effect";
 import { MERGE_QUEUE_BLOCKER } from "../../domain/merge-handoff.ts";
+import type { ProjectRemote } from "../../domain/fleet-records.ts";
 import { ReviewMismatchError } from "../../ports/workspace-provider.ts";
 import type { ForgeReview, LandingPlan, LandingReceipt } from "../../ports/workspace-provider.ts";
 import { command, git } from "./git.ts";
+
+export interface GitHubRepositoryTarget {
+  remote: string;
+  url: string;
+  repo: string;
+}
+
+export interface GitHubTarget {
+  base: GitHubRepositoryTarget;
+  head: GitHubRepositoryTarget;
+}
+
+type TargetInput = string | GitHubTarget;
+
+const githubURL = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?$/;
+
+export function parseGitHubRepository(url: string) {
+  const match = githubURL.exec(url);
+  return match?.[1] && match[2] ? `${match[1]}/${match[2]}` : undefined;
+}
+
+export function gitHubTarget(origin: string, pushRemote?: ProjectRemote): GitHubTarget {
+  const repo = parseGitHubRepository(origin);
+  if (!repo) throw new Error("PR landing requires a GitHub origin.");
+  const base = { remote: "origin", url: origin, repo };
+  if (!pushRemote) return { base, head: base };
+  const headRepo = parseGitHubRepository(pushRemote.url);
+  if (!headRepo) throw new Error("PR landing requires a GitHub fork push remote.");
+  return { base, head: { remote: pushRemote.name, url: pushRemote.url, repo: headRepo } };
+}
+
+function normalizeTarget(input?: TargetInput): GitHubTarget | undefined {
+  if (input === undefined) return undefined;
+  if (typeof input !== "string") return input;
+  return gitHubTarget(input);
+}
 
 const pullSchema = Schema.Struct({
   html_url: Schema.String,
@@ -112,7 +149,7 @@ async function branchRules(root: string, path: string) {
 
 const reviewFields = "map({id, state, user: .user.login, body})";
 
-export async function readComments(root: string, plan: LandingPlan, expectedOrigin: string) {
+export async function readComments(root: string, plan: LandingPlan, expectedOrigin?: TargetInput) {
   const { path } = await pullDetail(root, plan, expectedOrigin);
   const [reviews, comments] = await Promise.all([
     pages(root, pullReviews, `${path}/reviews`, reviewFields),
@@ -130,111 +167,153 @@ export async function readComments(root: string, plan: LandingPlan, expectedOrig
   ];
 }
 
-async function origin(root: string, expected?: string) {
-  const url = (await git(root, "config", "--get", "remote.origin.url")).trim();
-  const match = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(url);
-  if (!match?.[1] || !match[2]) throw new Error("PR landing requires a GitHub origin.");
-  if (expected !== undefined) {
+async function repository(root: string, target: GitHubRepositoryTarget, verifyEffective: boolean) {
+  const url = (await git(root, "config", "--get", `remote.${target.remote}.url`)).trim();
+  const repo = parseGitHubRepository(url);
+  if (!repo || repo.toLowerCase() !== target.repo.toLowerCase()) throw new Error("PR landing requires the recorded GitHub repository.");
+  if (verifyEffective) {
     const effective = await Promise.all([
-      git(root, "remote", "get-url", "--all", "origin"), git(root, "remote", "get-url", "--push", "--all", "origin"),
+      git(root, "remote", "get-url", "--all", target.remote), git(root, "remote", "get-url", "--push", "--all", target.remote),
     ]);
-    if (url !== expected || effective.some((value) => value.trimEnd() !== expected)) {
-      throw new Error("Effective GitHub origin differs from the accepted project policy.");
+    if (url !== target.url || effective.some((value) => value.trimEnd() !== target.url)) {
+      throw new Error(`Effective GitHub ${target.remote} remote differs from the accepted project policy.`);
     }
   }
-  return { owner: match[1], repo: `${match[1]}/${match[2]}` };
+  return target;
 }
 
-function receipt(pull: GitHubPull, repo: string, plan: LandingPlan): LandingReceipt {
+async function resolveTarget(root: string, input?: TargetInput) {
+  const target = normalizeTarget(input);
+  if (target) {
+    await repository(root, target.base, true);
+    if (target.head.remote !== target.base.remote || target.head.url !== target.base.url) {
+      await repository(root, target.head, true);
+    }
+    return target;
+  }
+  const url = (await git(root, "config", "--get", "remote.origin.url")).trim();
+  const repo = parseGitHubRepository(url);
+  if (!repo) throw new Error("PR landing requires a GitHub origin.");
+  const base = { remote: "origin", url, repo };
+  return { base, head: base };
+}
+
+function boundRepositories(plan: LandingPlan, target: GitHubTarget) {
+  if (plan.baseRepository && plan.baseRepository.toLowerCase() !== target.base.repo.toLowerCase()) {
+    throw new ReviewMismatchError("GitHub pull request base repository differs from the recorded project policy.");
+  }
+  if (plan.headRepository && plan.headRepository.toLowerCase() !== target.head.repo.toLowerCase()) {
+    throw new ReviewMismatchError("GitHub pull request head repository differs from the recorded project policy.");
+  }
+  return { base: target.base.repo, head: plan.headRepository ?? target.head.repo };
+}
+
+function receipt(pull: GitHubPull, repo: string, plan: LandingPlan, headRepo: string): LandingReceipt {
   if (pull.base.ref !== plan.baseBranch || pull.head.ref !== plan.branch || pull.head.sha !== plan.workerHead ||
-    pull.head.repo.full_name.toLowerCase() !== repo.toLowerCase() ||
+    pull.head.repo.full_name.toLowerCase() !== headRepo.toLowerCase() ||
     !pull.html_url.toLowerCase().startsWith(`https://github.com/${repo.toLowerCase()}/pull/`)) {
     throw new ReviewMismatchError("GitHub pull request does not match the recorded repository, base, and head.");
   }
-  return { head: pull.head.sha, prURL: pull.html_url };
+  return {
+    head: pull.head.sha, prURL: pull.html_url,
+    ...(plan.baseRepository || plan.headRepository ? { headRepository: headRepo, baseRepository: repo } : {}),
+  };
 }
 
-export async function findPull(root: string, plan: LandingPlan, expectedOrigin?: string): Promise<LandingReceipt | undefined> {
-  const { owner, repo } = await origin(root, expectedOrigin);
-  const query = new URLSearchParams({ state: "all", head: `${owner}:${plan.branch}` });
+export async function findPull(root: string, plan: LandingPlan, expectedOrigin?: TargetInput): Promise<LandingReceipt | undefined> {
+  const target = await resolveTarget(root, expectedOrigin);
+  const { base: repo, head: headRepo } = boundRepositories(plan, target);
+  const head = `${headRepo.split("/")[0]}:${plan.branch}`;
+  const query = new URLSearchParams({ state: "all", head });
   const response = await command(root, "gh-axi", [
     "api", `/repos/${repo}/pulls?${query}`, "--hostname", "github.com", "--full", "--jq", `map(${pullFields})`,
   ]);
   const pulls = parsePulls(decode(response));
   if (pulls.length > 1) throw new Error("Multiple GitHub pull requests match the worker branch.");
   if (plan.previous && plan.previous.head !== plan.workerHead && pulls[0]?.head.sha === plan.previous.head) return;
-  return pulls[0] && receipt(pulls[0], repo, plan);
+  return pulls[0] && receipt(pulls[0], repo, plan, headRepo);
 }
 
-export async function openPull(root: string, plan: LandingPlan, expectedOrigin?: string): Promise<LandingReceipt> {
+export async function openPull(root: string, plan: LandingPlan, expectedOrigin?: TargetInput): Promise<LandingReceipt> {
   if (plan.previous) return updatePull(root, plan, plan.previous, expectedOrigin);
-  const { repo } = await origin(root, expectedOrigin);
+  const target = await resolveTarget(root, expectedOrigin);
+  const { base: repo, head: headRepo } = boundRepositories(plan, target);
   const remoteRef = `refs/heads/${plan.baseBranch}`;
   const assertRemote = async () => {
-    const remote = (await git(root, "ls-remote", "--refs", "origin", remoteRef)).trim();
+    const remote = (await git(root, "ls-remote", "--refs", target.base.remote, remoteRef)).trim();
     if (remote !== `${plan.baseHead}\t${remoteRef}`) throw new Error("GitHub base does not match the recorded base commit.");
   };
   await assertRemote();
-  const existing = await findPull(root, plan, expectedOrigin);
+  const nested = expectedOrigin === undefined ? undefined : target;
+  const existing = await findPull(root, plan, nested);
   if (existing) return existing;
   const ref = `refs/heads/${plan.branch}`;
   if (ref === remoteRef) throw new Error("Refusing to publish directly to the target branch.");
-  const remote = (await git(root, "ls-remote", "--refs", "origin", ref)).trim();
+  const remote = (await git(root, "ls-remote", "--refs", target.head.remote, ref)).trim();
   if (remote && remote !== `${plan.workerHead}\t${ref}`) throw new Error("The remote worker branch already exists at a different head.");
-  if (!remote) await git(root, "push", "--porcelain", `--force-with-lease=${ref}:`, "origin", `${plan.workerHead}:${ref}`);
+  if (!remote) await git(root, "push", "--porcelain", `--force-with-lease=${ref}:`, target.head.remote, `${plan.workerHead}:${ref}`);
   await assertRemote();
+  const sameRepository = repo.toLowerCase() === headRepo.toLowerCase();
+  const head = sameRepository ? plan.branch : `${headRepo.split("/")[0]}:${plan.branch}`;
   const created = await command(root, "gh-axi", [
     "api", "POST", `/repos/${repo}/pulls`, "--hostname", "github.com", "--full", "--jq", pullFields,
     "--field", `title=Firstmate: ${plan.branch}`,
     "--field", `body=Worker head: ${plan.workerHead}\nRecorded base: ${plan.baseHead}`,
     "--field", `base=${plan.baseBranch}`,
-    "--field", `head=${plan.branch}`,
+    "--field", `head=${head}`,
   ], 30_000);
   const pull = parsePull(decode(created));
   if (pull.base.sha !== plan.baseHead) throw new Error(`GitHub base moved during PR creation: ${pull.html_url}`);
-  return receipt(pull, repo, plan);
+  return receipt(pull, repo, plan, headRepo);
 }
 
-async function updatePull(root: string, plan: LandingPlan, previous: LandingReceipt, expectedOrigin?: string) {
+async function updatePull(root: string, plan: LandingPlan, previous: LandingReceipt, expectedOrigin?: TargetInput) {
+  const target = await resolveTarget(root, expectedOrigin);
+  const { base: repo, head: headRepo } = boundRepositories(plan, target);
+  const nested = expectedOrigin === undefined ? undefined : target;
   const ref = `refs/heads/${plan.branch}`;
   if (!previous.prURL || plan.branch === plan.baseBranch) throw new Error("No recorded worker pull request can be updated.");
-  const remote = (await git(root, "ls-remote", "--refs", "origin", ref)).trim().split("\t")[0];
+  const remote = (await git(root, "ls-remote", "--refs", target.head.remote, ref)).trim().split("\t")[0];
   if (remote !== previous.head && remote !== plan.workerHead) throw new Error("The remote worker branch moved outside Firstmate.");
   if (remote !== plan.workerHead) {
     const { pull } = await pullDetail(root,
-      { ...plan, workerHead: previous.head, review: { url: previous.prURL, method: "squash" } }, expectedOrigin);
+      { ...plan, workerHead: previous.head, review: { url: previous.prURL, method: "squash" } }, nested);
     if (pull.state !== "open") throw new Error("The recorded pull request is closed.");
     await git(root, "merge-base", "--is-ancestor", previous.head, plan.workerHead);
-    await git(root, "push", "--porcelain", `--force-with-lease=${ref}:${previous.head}`, "origin", `${plan.workerHead}:${ref}`);
+    await git(root, "push", "--porcelain", `--force-with-lease=${ref}:${previous.head}`, target.head.remote, `${plan.workerHead}:${ref}`);
   }
-  const updated = await findPull(root, plan, expectedOrigin);
+  const updated = await findPull(root, plan, nested);
   if (updated?.prURL !== previous.prURL) throw new Error("GitHub has not confirmed the updated pull request head.");
   return updated;
 }
 
-async function pullDetail(root: string, plan: LandingPlan, expectedOrigin?: string) {
+async function pullDetail(root: string, plan: LandingPlan, expectedOrigin?: TargetInput) {
   if (!plan.review) throw new Error("Supply a recorded GitHub review.");
-  const { repo } = await origin(root, expectedOrigin);
+  const target = await resolveTarget(root, expectedOrigin);
+  const { base: repo, head: headRepo } = boundRepositories(plan, target);
   const url = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(plan.review.url);
   if (!url || url[1]?.toLowerCase() !== repo.toLowerCase()) throw new Error("This review is outside the authorized GitHub repository.");
   const path = `/repos/${repo}/pulls/${url[2]}`;
   const pull = await api(root, details, path, "--jq", pullDetailFields);
-  receipt(pull, repo, plan);
+  receipt(pull, repo, plan, headRepo);
   if (pull.html_url.toLowerCase() !== plan.review.url.toLowerCase() || pull.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) {
     throw new ReviewMismatchError("GitHub review no longer matches the recorded repository and pull request.");
   }
-  return { pull, path, repo };
+  return { pull, path, repo, headRepo };
 }
 
-export async function mergedPull(root: string, plan: LandingPlan, expectedOrigin: string): Promise<LandingReceipt | undefined> {
-  const { pull } = await pullDetail(root, plan, expectedOrigin);
+export async function mergedPull(root: string, plan: LandingPlan, expectedOrigin?: TargetInput): Promise<LandingReceipt | undefined> {
+  const { pull, repo, headRepo } = await pullDetail(root, plan, expectedOrigin);
   if (pull.state === "closed" && pull.merged && /^[a-f0-9]{40}$/.test(pull.merge_commit_sha ?? "")) {
-    return { head: pull.merge_commit_sha!, prURL: pull.html_url };
+    return {
+      head: pull.merge_commit_sha!, prURL: pull.html_url,
+      ...(plan.baseRepository || plan.headRepository ? { headRepository: headRepo, baseRepository: repo } : {}),
+    };
   }
 }
 
-export async function readReview(root: string, plan: LandingPlan, expectedOrigin: string): Promise<ForgeReview> {
-  const { pull, path, repo } = await pullDetail(root, plan, expectedOrigin);
+export async function readReview(root: string, plan: LandingPlan, expectedOrigin?: TargetInput): Promise<ForgeReview> {
+  const { pull, path, repo, headRepo } = await pullDetail(root, plan, expectedOrigin);
   const result: ForgeReview = {
     url: pull.html_url, head: pull.head.sha,
     headRepository: pull.head.repo.full_name.toLowerCase(), headBranch: pull.head.ref,
@@ -250,7 +329,7 @@ export async function readReview(root: string, plan: LandingPlan, expectedOrigin
     if (!result.open) return result;
   }
   const branch = encodeURIComponent(plan.baseBranch);
-  const commit = `/repos/${repo}/commits/${plan.workerHead}`;
+  const commit = `/repos/${headRepo}/commits/${plan.workerHead}`;
   const [reviews, runs, statuses, classic, rules] = await Promise.all([
     pages(root, pullReviews, `${path}/reviews`, reviewFields),
     api(root, checkRuns, `${commit}/check-runs?filter=latest&per_page=100`, "--jq",
@@ -299,9 +378,16 @@ export async function readReview(root: string, plan: LandingPlan, expectedOrigin
   return result;
 }
 
-export async function mergePull(root: string, plan: LandingPlan, expectedOrigin: string): Promise<LandingReceipt> {
+export async function mergePull(root: string, plan: LandingPlan, expectedOrigin?: TargetInput): Promise<LandingReceipt> {
   const review = await readReview(root, plan, expectedOrigin);
-  if (review.mergedHead) return { head: review.mergedHead, prURL: review.url };
+  if (review.mergedHead) {
+    const target = await resolveTarget(root, expectedOrigin);
+    const { base: repo, head: headRepo } = boundRepositories(plan, target);
+    return {
+      head: review.mergedHead, prURL: review.url,
+      ...(plan.baseRepository || plan.headRepository ? { headRepository: headRepo, baseRepository: repo } : {}),
+    };
+  }
   if (review.blockers.length) throw new Error(review.blockers.join("; "));
   if (review.changesRequested && !plan.review?.acknowledgedChanges) throw new Error("A reviewer requested changes.");
   const { path, pull } = await pullDetail(root, plan, expectedOrigin);

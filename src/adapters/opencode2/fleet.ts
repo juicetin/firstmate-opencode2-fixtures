@@ -6,7 +6,8 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Fleet } from "../../domain/fleet.ts";
-import type { Project, ProjectPolicy } from "../../domain/fleet-records.ts";
+import type { Project, ProjectPolicy, ProjectRemote } from "../../domain/fleet-records.ts";
+import { resolveWorktreeRoot, validateProjectPolicy } from "../../domain/project-policy.ts";
 import { Workers } from "../../domain/workers.ts";
 import { attentionHook, createAttention } from "./attention.ts";
 import { command, exitCode, git } from "./git.ts";
@@ -42,11 +43,14 @@ const shipFields = {
 const taskInput = Schema.Struct({
   ...shipFields, project: short, kind: Schema.Literals(["ship", "scout"]), base: Schema.optionalKey(short),
 });
+const remote = Schema.Struct({ name: short, url: short });
 const projectInput = Schema.Struct({
   key: short, root: short, base: short, allowedBases: Schema.optionalKey(Schema.Array(short)),
   branchPrefix: Schema.optionalKey(short), capacity: Schema.Number,
   mode: Schema.Literals(["local-only", "direct-PR", "no-mistakes", "no-mistakes-prod-only"]),
   forge: Schema.Literals(["none", "github"]), origin: Schema.optionalKey(short),
+  remotes: Schema.optionalKey(Schema.Array(remote)), pushRemote: Schema.optionalKey(remote),
+  worktreeRoot: Schema.optionalKey(short),
   yolo: Schema.Boolean, validation: Schema.optionalKey(text), model: Schema.optionalKey(model), clone: Schema.optionalKey(short),
   mergeMethod: Schema.optionalKey(Schema.Literals(["merge", "squash", "rebase"])),
 });
@@ -62,7 +66,6 @@ Captain calls are durable task holds, not prose inferred from reports. Use fleet
 fleet_captain_answer or fleet_captain_release with the captain's exact words, and fleet_captain_complete for every report
 or visual-review inventory, including an explicit empty result. Reconcile only through a recorded request and evidence.
 Only an exact answer, evidence-backed reconciliation, or a declared forge settlement resolves a captain call.`;
-const github = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)[\w.-]+\/[\w.-]+$/;
 const tools = [
   "fleet_project", "fleet_intake", "fleet_dispatch", "fleet_status", "fleet_hold", "fleet_unblock", "fleet_steer",
   "fleet_promote", "fleet_land", "fleet_publish", "fleet_forge", "fleet_pipeline", "fleet_decision", "fleet_posture",
@@ -81,29 +84,34 @@ const readActions = ["read", "grep", "glob"];
 const supervisor = "firstmate-supervisor";
 const supervision = "firstmate-supervision";
 
-async function originURLs(root: string) {
-  const remotes = (await git(root, "remote")).trim().split("\n");
-  if (!remotes.includes("origin")) return [];
+async function remoteURLs(root: string, name: string) {
+  const remotes = (await git(root, "remote")).trim().split("\n").filter(Boolean);
+  if (!remotes.includes(name)) return;
   return (await Promise.all([
-    git(root, "remote", "get-url", "--all", "origin"),
-    git(root, "remote", "get-url", "--push", "--all", "origin"),
-  ])).flatMap((output) => output.trimEnd().split("\n"));
+    git(root, "remote", "get-url", "--all", name),
+    git(root, "remote", "get-url", "--push", "--all", name),
+  ])).flatMap((output) => output.trimEnd().split("\n").filter(Boolean));
+}
+
+async function originURLs(root: string) {
+  return await remoteURLs(root, "origin") ?? [];
 }
 
 function validatePath(root: string) {
   if (!isAbsolute(root) || resolve(root) !== root) throw new Error("Supply a normalized absolute directory path.");
 }
 
-function validateOrigin(policy: ProjectPolicy) {
-  if (policy.forge === "github" && (!policy.origin || !github.test(policy.origin))) {
-    throw new Error("GitHub policy requires a credential-free github.com origin.");
+async function requireRemote(root: string, remote: ProjectRemote, purpose: string) {
+  const urls = await remoteURLs(root, remote.name);
+  if (!urls) throw new Error(`The checkout has no ${purpose} remote named ${remote.name}.`);
+  if (!urls.length || urls.some((url) => url !== remote.url)) {
+    throw new Error(`The checkout's effective ${remote.name} URLs do not match the recorded ${purpose} remote.`);
   }
-  if (policy.origin && !github.test(policy.origin)) validatePath(policy.origin);
 }
 
 async function describeCheckout(policy: ProjectPolicy) {
   validatePath(policy.root);
-  validateOrigin(policy);
+  validateProjectPolicy(policy);
   const [canonical, top, common, checkout, urls] = await Promise.all([
     realpath(policy.root),
     git(policy.root, "rev-parse", "--show-toplevel"),
@@ -114,8 +122,24 @@ async function describeCheckout(policy: ProjectPolicy) {
   if (canonical !== policy.root || top.trimEnd() !== canonical || common.trimEnd() !== checkout.trimEnd()) {
     throw new Error("Register the physical canonical Git checkout, not a symlink, subdirectory or linked worktree.");
   }
-  if (policy.origin ? !urls.length || urls.some((url) => url !== policy.origin) : urls.length) {
+  const contextOrigin = policy.origin ??
+    (policy.forge === "none" ? policy.remotes?.find((remote) => remote.name === "origin")?.url : undefined);
+  if (contextOrigin ? !urls.length || urls.some((url) => url !== contextOrigin) : urls.length) {
     throw new Error("The checkout's effective fetch and push origins do not match the project policy.");
+  }
+  if (policy.forge === "github" && policy.pushRemote) await requireRemote(policy.root, policy.pushRemote, "fork push");
+  if (policy.forge === "none") {
+    for (const remote of policy.remotes ?? []) await requireRemote(policy.root, remote, "context");
+  }
+  if (policy.worktreeRoot !== undefined) {
+    const root = resolveWorktreeRoot(policy.root, policy.worktreeRoot);
+    const info = await lstat(root).catch((error) => {
+      if (exitCode(error) === "ENOENT") return undefined;
+      throw error;
+    });
+    if (info && (!info.isDirectory() || info.isSymbolicLink() || await realpath(root) !== root)) {
+      throw new Error("The repo-managed worktreeRoot must be a physical directory, not a file or symlink.");
+    }
   }
   await Promise.all([policy.base, ...(policy.allowedBases ?? [])].map(async (base) => {
     if (!/^[\w][\w./-]{0,179}$/.test(base)) throw new Error("Invalid authorized base.");
@@ -231,7 +255,7 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
       return { ...policy, lineage, projectID: native.project.id };
     },
     async clone(policy, source) {
-      validateOrigin(policy);
+      validateProjectPolicy(policy);
       validatePath(policy.root);
       if (await realpath(dirname(policy.root)) !== dirname(policy.root)) throw new Error("Clone parent must be a physical directory.");
       try {
@@ -241,6 +265,11 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
         if (exitCode(error) !== "ENOENT") throw error;
         await command(dirname(policy.root), "git",
           ["-c", "protocol.ext.allow=never", "clone", "--", source, policy.root], 30 * 60 * 1_000);
+        // The clone supplies origin. Record the other policy-authorized remotes
+        // without granting any publication authority.
+        for (const remote of [...(policy.remotes ?? []), ...(policy.pushRemote ? [policy.pushRemote] : [])]) {
+          if (remote.name !== "origin") await git(policy.root, "remote", "add", remote.name, remote.url);
+        }
       }
     },
     async form(decision) {
@@ -279,6 +308,8 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
       const scope = {
         repoRoot: project.root, projectID: project.projectID, origin: project.origin,
         upstream: project.forge === "github" ? project.origin : undefined,
+        pushRemote: project.pushRemote, worktreeRoot: project.worktreeRoot,
+        github: project.forge === "github",
       };
       return new Workers(scope, runtime, new OpenCode2Worktrees(ctx, scope, () => runtime.client()), store, openCodeSerial, fleet, attention);
     },
@@ -368,7 +399,7 @@ export async function setupFleet(ctx: Plugin.Context): Promise<Plugin.Cleanup | 
     add("fleet_project", "Request native approval to register, rebind or clone a project with an explicit policy.", projectInput,
       (id, { clone, ...policy }) => fleet.register(id, policy, clone));
     add("fleet_intake", "Record a ship or scout in the project backlog.", taskInput, (id, input) => fleet.intake(id, input));
-    add("fleet_dispatch", "Dispatch an exact queued task into its registered project's native worktree.",
+    add("fleet_dispatch", "Dispatch an exact queued task into its registered project's worktree.",
       Schema.Struct({ id: sessionID }), (id, args) => fleet.dispatch(id, args.id));
     add("fleet_status", "Read bounded fleet status, or the evidence and report of one exact task.",
       Schema.Struct({ id: Schema.optionalKey(sessionID), limit: Schema.optionalKey(Schema.Int), cursor: Schema.optionalKey(sessionID) }),

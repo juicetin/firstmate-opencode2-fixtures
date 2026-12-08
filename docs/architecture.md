@@ -8,6 +8,7 @@ Fleet mode binds a single root `liaison` session at a neutral location.
 It selects `Workers` using the exact authorized project's native ID and canonical checkout.
 Single-project mode still exposes the four original tools to a root `liaison` at the canonical checkout.
 A worker session has its own native transcript and runs at the recorded worktree location.
+A project's `worktreeRoot` policy replaces native pool path selection with an exact `<root>/<task-id>` Git worktree; creation, recovery, promotion and cleanup all resolve that same path and refuse unsafe existing locations.
 Ships and single-project workers use the ordinary `build` agent; fleet scouts use the read-only `firstmate-scout` agent.
 
 ## Ownership
@@ -84,7 +85,8 @@ Startup and explicit reconciliation reread persisted decisions and native state.
 The plugin stores notices before replay boundaries and uses stable native message IDs, so rereading an outcome does not start a second notice for that turn.
 
 Git handles ref and ancestry proof.
-The GitHub adapter uses the existing `gh-axi` transport and binds a direct merge to the verified pull head.
+Project policy distinguishes non-publishing local-only remotes from the GitHub base and fork push repositories; a remote's presence never supplies publication authority.
+The GitHub adapter uses the existing `gh-axi` transport, pushes a fork direct-PR branch only to the configured fork, opens the PR against the upstream base, and binds a direct merge to the verified pull head, head repository, and SHA.
 Because `gh-axi` flattens a rules 403, a raw `gh api` read classifies only the plan-without-branch-rules body; every other unreadable rules response still refuses.
 GitHub's synchronous endpoint does not bind the base in that request, so the adapter rereads the base and review before submission and confirms the result afterward.
 The no-mistakes adapter uses its existing AXI CLI, stores exact gates and outcomes, and reattaches to the daemon after an interrupted drive.

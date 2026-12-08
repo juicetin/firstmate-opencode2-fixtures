@@ -32,10 +32,28 @@ Registered repositories and their local OpenCode configuration must be trusted b
 ## Register and queue work
 
 Ask the liaison to register a named project with its canonical checkout path, base, optional additional allowed bases, branch prefix, capacity, and delivery policy.
-For publishing projects, name the GitHub origin and merge method.
+For publishing projects, name the GitHub `origin` and merge method.
+`origin` is the base repository: the branch target and the repository that receives the pull request.
+A fork direct-PR policy additionally names `pushRemote` with its Git remote `name` and `url`.
+Publication pushes only to that fork, opens the pull request against `origin`, uses the fork owner's head, and records the exact head repository and SHA.
+The fork push repository must differ from the upstream base, and Firstmate never pushes the worker branch to `origin` in that configuration.
 Review the native form before approving.
+
+A `local-only` project uses `forge: none`.
+Its `origin` and optional `remotes` are non-publishing context; GitHub and Bitbucket URLs are accepted, but no remote grants publication authority.
+Dispatch does not fetch them for authority, `fleet_publish` remains unavailable, and landing uses only the guarded local fast-forward path.
+Every recorded context remote must exist with the recorded effective fetch and push URLs.
+
+Set `worktreeRoot` to a repo-relative directory, or an absolute directory inside the checkout, when the project owns its worktree layout.
+Workers are created and reused at exactly `<root>/<task-id>` for dispatch, resume, restart recovery, promotion, and cleanup.
+A missing target is created only there; an existing file, symlink, unrelated directory, or ambiguous worktree is refused, and the native worktree pool is never a fallback.
+The root must be ignored or excluded by the project's own Git ignore rules if it lives inside the checkout.
+
 For a clone, give an explicit source equal to the authorized origin and a destination below an existing physical directory.
+The clone supplies `origin`; policy-authorized context and fork remotes are added to it without granting publication authority.
 Lookup, dispatch and steering use exact IDs.
+A project that is not registered is excluded from the OC2 worker registry.
+The legacy `firstmate` checkout may stay excluded, or be registered explicitly as local-only for break-glass work; neither choice grants upstream publication.
 
 To rebind a moved checkout, settle or retire its existing workers first and then register the same key with the new path.
 The registry requires the same Git directory identity and OpenCode project ID.
@@ -98,8 +116,10 @@ Use the task detail in `fleet_status` to inspect its branch, exact HEAD, worktre
 
 - **Local-only:** Use `fleet_land` on the reviewed head.
   Git must still show the recorded base and a clean, committed, descendant head.
+  Recorded GitHub or Bitbucket remotes are context only: local-only work never pushes, publishes, or fast-forwards from them.
 - **Direct-PR:** Use `fleet_publish` to approve publication of the reviewed head.
   `fleet_forge` refreshes the actual GitHub review and checks before landing.
+  With `pushRemote`, the worker branch goes only to that fork, the PR targets the upstream `origin`, and the publication receipt binds the fork head repository and exact SHA.
   GitHub rule and check reads require repository permissions; unreadable rules, omitted required checks, drafts, conflicts, and merge queues refuse automatic submission.
   GitHub reports a private repository on a plan without branch rules as a 403; this adapter treats only that specific product boundary as proof that no merge-queue rule exists.
   OpenCode supplies no authenticated forge-webhook identity or delivery stream, and a merge-queue entry can complete after the authority that requested it.
@@ -172,6 +192,7 @@ It does not create a decision, receipt, queue submission, waiver, or landing aut
 After T09 completes, use `fleet_forge` to observe the actual GitHub state; normal `fleet_land` still needs that independent confirmation and its existing guards before cleanup.
 
 For GitHub projects, dispatch and confirmed landing fast-forward the local base from `origin`; a diverged or dirty base refuses.
+A fork direct-PR policy still reads and fast-forwards the base from upstream `origin`; only the worker branch goes to the fork.
 Workers keep the base recorded when they started, so a sibling whose base has since moved needs retirement and a new task.
 
 ## Captain calls and completion attestation

@@ -3,6 +3,12 @@ import type { ModelSelection } from "../ports/agent-runtime.ts";
 export type Mode = "local-only" | "direct-PR" | "no-mistakes";
 export type Posture = "attended" | "quiet" | "away";
 
+/** A named Git remote recorded by project policy. */
+export interface ProjectRemote {
+  name: string;
+  url: string;
+}
+
 export interface ProjectPolicy {
   key: string;
   root: string;
@@ -12,7 +18,14 @@ export interface ProjectPolicy {
   capacity: number;
   mode: Mode | "no-mistakes-prod-only";
   forge: "none" | "github";
+  /** Base repository for GitHub delivery, or the primary non-publishing remote for local-only projects. */
   origin?: string;
+  /** Additional non-publishing remote context. Valid only for local-only projects. */
+  remotes?: readonly ProjectRemote[];
+  /** Fork push target for direct-PR delivery. The PR is still opened against origin. */
+  pushRemote?: ProjectRemote;
+  /** Repo-managed worktree root; workers use exactly <root>/<task-id>. */
+  worktreeRoot?: string;
   yolo: boolean;
   validation?: string;
   model?: ModelSelection;
