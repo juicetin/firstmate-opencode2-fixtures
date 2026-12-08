@@ -41,7 +41,7 @@ const signatureMaterial = (request) => canonical({
   idempotency_key: request.idempotency_key,
   op: request.op,
   peer: request.peer,
-  project: request.project ?? null,
+  project: request.project ?? "",
   liaison_id: request.client.liaison_id,
   payload_sha256: payloadHash(request.payload),
 });

@@ -68,11 +68,12 @@ The HMAC-SHA256 signature is base64 over this canonical JSON object:
 }
 ```
 
-`project` is JSON `null` when absent. `payload_sha256` is SHA-256 over the
-canonical payload JSON. Canonical JSON is UTF-8, recursively key-sorted, with
-no insignificant whitespace and array order preserved. The fixture adapter
-under `tests/fixtures/` uses this same published basis; the production
-adapter must agree before joint rehearsal.
+`project` is the empty string when absent, and an explicitly empty project has
+the same signed representation. `payload_sha256` is SHA-256 over the canonical
+payload JSON. Canonical JSON is UTF-8, recursively key-sorted, with no
+insignificant whitespace and array order preserved. The fixture adapter under
+`tests/fixtures/` uses this same published basis; the production adapter must
+agree before joint rehearsal.
 
 ## Liaison-only surface
 

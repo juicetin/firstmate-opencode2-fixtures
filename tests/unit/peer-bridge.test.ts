@@ -9,6 +9,7 @@ import {
   canonicalJSON,
   PEER_SCHEMA,
   peerKeyID,
+  peerSignatureMaterial,
   payloadHash,
   signPeerRequest,
   verifyPeerSignature,
@@ -41,6 +42,42 @@ test("canonical payload hashing and HMAC cover the exact request fields", () => 
   assert.equal(verifyPeerSignature({ ...request, peer: "other" }, key), false);
   assert.equal(verifyPeerSignature({ ...request, request_id: "req_other" }, key), false);
   assert.equal(peerKeyID(key), `k_${createHash("sha256").update(key).digest("hex").slice(0, 16)}`);
+});
+
+test("signature material signs an absent project as an empty string and preserves scoped projects", () => {
+  const key = Buffer.from("0123456789abcdef0123456789abcdef");
+  const base = {
+    schema: PEER_SCHEMA,
+    request_id: "req_project_representation",
+    idempotency_key: "0123456789abcdef0123456789abcdef",
+    op: "peer.describe" as const,
+    peer: "oc2-native",
+    client: { kind: "oc2-liaison" as const, liaison_id: "ses_liaison" },
+    payload: {},
+  };
+  const omitted = base;
+  const explicitEmpty = { ...base, project: "" };
+  const scoped = { ...base, project: "firstmate-opencode2" };
+
+  const omittedMaterial = peerSignatureMaterial(omitted);
+  assert.ok(omittedMaterial.includes('"project":""'));
+  assert.ok(!omittedMaterial.includes('"project":null'));
+  assert.equal(peerSignatureMaterial(explicitEmpty), omittedMaterial);
+  assert.ok(peerSignatureMaterial(scoped).includes('"project":"firstmate-opencode2"'));
+
+  const projectlessAuth = signPeerRequest(omitted, key);
+  assert.equal(verifyPeerSignature({ ...omitted, auth: projectlessAuth }, key), true);
+  const explicitEmptyAuth = signPeerRequest(explicitEmpty, key);
+  assert.equal(explicitEmptyAuth.signature, projectlessAuth.signature);
+  assert.equal(verifyPeerSignature({ ...explicitEmpty, auth: explicitEmptyAuth }, key), true);
+  const scopedAuth = signPeerRequest(scoped, key);
+  assert.equal(verifyPeerSignature({ ...scoped, auth: scopedAuth }, key), true);
+  assert.equal(verifyPeerSignature({ ...scoped, project: "other", auth: scopedAuth }, key), false);
+
+  // B02 is independent: payload hashing stays canonical JSON without a newline.
+  assert.equal(payloadHash({}), "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
+  assert.notEqual(payloadHash({}),
+    createHash("sha256").update(`${canonicalJSON({})}\n`, "utf8").digest("hex"));
 });
 
 test("peer environment allowlist and per-operation deadlines are bounded", () => {

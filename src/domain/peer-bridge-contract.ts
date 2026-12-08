@@ -329,10 +329,11 @@ export function peerKeyID(key: Uint8Array): string {
 }
 
 /**
- * The signed representation is a canonical JSON object. `project` is null when
- * the request has no project; `payload_sha256` binds the exact canonical
- * payload bytes. This helper is shared by the fixture contract tests and is
- * intentionally independent of the transport.
+ * The signed representation is a canonical JSON object. `project` is the
+ * empty string when the request has no project (including an explicitly empty
+ * project); `payload_sha256` binds the exact canonical payload bytes. This
+ * helper is shared by the fixture contract tests and is intentionally
+ * independent of the transport.
  */
 export function peerSignatureMaterial(request: Omit<PeerRequest, "auth">): string {
   return canonicalJSON({
@@ -341,7 +342,7 @@ export function peerSignatureMaterial(request: Omit<PeerRequest, "auth">): strin
     idempotency_key: request.idempotency_key,
     op: request.op,
     peer: request.peer,
-    project: request.project ?? null,
+    project: request.project ?? "",
     liaison_id: request.client.liaison_id,
     payload_sha256: payloadHash(request.payload),
   });

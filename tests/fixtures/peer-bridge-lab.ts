@@ -264,7 +264,7 @@ function signFixture(unsigned: Record<string, unknown>, key: Buffer, keyID: stri
     idempotency_key: unsigned.idempotency_key,
     op: unsigned.op,
     peer: unsigned.peer,
-    project: (unsigned.project as string | undefined) ?? null,
+    project: (unsigned.project as string | undefined) ?? "",
     liaison_id: (unsigned.client as { liaison_id: string }).liaison_id,
     payload_sha256: createHash("sha256").update(canonicalFixture(unsigned.payload), "utf8").digest("hex"),
   });
