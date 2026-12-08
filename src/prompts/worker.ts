@@ -2,11 +2,13 @@ import type { WorkerRecord } from "../domain/record.ts";
 
 export function workerInstructions(
   task: string, directory: string, branch: string, contract?: WorkerRecord["contract"], evidence?: string,
+  memory?: string,
 ): string {
   if (contract?.kind === "scout") return [
     `Investigate the assigned question in ${directory}.`,
     "Return a standalone report in your final answer. Do not edit files, commit, publish, or implement recommendations.",
     "State the evidence, conclusions, and uncertainties.",
+    ...(memory ? ["", memory] : []),
     "",
     task,
   ].join("\n");
@@ -16,6 +18,7 @@ export function workerInstructions(
     "Keep all changes in this worktree. Do not push, merge, or manage any worktree.",
     "Commit your intended changes. Run relevant validation and report the exact commands and their outcomes.",
     "Report incomplete work, blockers, and caveats explicitly. Leave no background work running at handoff.",
+    ...(memory ? ["", memory] : []),
     "",
     "Assigned task:",
     task,

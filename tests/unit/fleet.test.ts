@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { OpenCode2Runtime } from "../../src/adapters/opencode2/runtime.ts";
 import { Fleet } from "../../src/domain/fleet.ts";
 import type { PipelineRun, Project, Records, Task, TaskInput } from "../../src/domain/fleet-records.ts";
+import { noteCost } from "../../src/domain/memory.ts";
 import type { WorkerRecord } from "../../src/domain/record.ts";
 import { Serial } from "../../src/domain/serial.ts";
 import { Workers } from "../../src/domain/workers.ts";
@@ -13,7 +14,7 @@ import type { ForgeReview, LandingReceipt, WorkspaceProvider, WorkspaceState } f
 
 const parentID = "ses_liaison";
 
-function harness(policy: Partial<Project> = {}) {
+function harness(policy: Partial<Project> = {}, memory: { budget?: number; passHorizon?: boolean } = {}) {
   const data = new Map<string, unknown>();
   const records: Records = {
     async get<T>(key: string) { return structuredClone(data.get(key)) as T | undefined; },
@@ -50,6 +51,7 @@ function harness(policy: Partial<Project> = {}) {
     offline: false, run: undefined as PipelineRun | undefined, review: undefined as ForgeReview | undefined,
     published: undefined as LandingReceipt | undefined, passes: false, validated: [] as string[],
     moved: false, scheduled: true, unschedulable: false, rejected: 0, files: new Map<string, string>(),
+    artifacts: new Map<string, string>(),
     messages: [] as { id: string; role: "user" | "assistant" | "compaction"; text: string; opaque?: boolean }[],
   };
   const runtime: AgentRuntime = {
@@ -116,11 +118,17 @@ function harness(policy: Partial<Project> = {}) {
     async latestRun() { return state.run; },
     async drivePipeline() { throw new Error("no-mistakes is not initialized"); },
     async readMemory(path) { return state.files.get(path)!; },
+    async writeArtifact(directory, name, content) {
+      const path = `${directory}/${name}`;
+      state.artifacts.set(path, content);
+      return path;
+    },
+    async readAnnotations(path) { return JSON.parse(state.files.get(path)!); },
     async supervision(active) {
       if (state.unschedulable) throw new Error("automation unavailable");
       state.scheduled = active;
     },
-  });
+  }, memory);
   const approve = async (proposal: unknown) => {
     const { id } = proposal as { id: string };
     answers.set(id, "approve");
@@ -523,4 +531,129 @@ test("a sweep marks a provider compaction as unreadable rather than swept", asyn
   lab.state.messages = await runtime.transcript(parentID);
   assert.match((await lab.fleet.sweep(parentID)).messages[0]!.text, /cannot be read/);
   assert.deepEqual((await lab.fleet.completeSweep(parentID, "c1")).unreadable, ["c1"]);
+});
+
+const day = (offset: number) => new Date(Date.now() + offset * 24 * 60 * 60 * 1_000).toISOString().slice(0, 10);
+
+function projectNote(key: string, text: string) {
+  return { key, text, updatedAt: Date.now() };
+}
+
+test("stow applies tier defaults, pass decay, and an evidence-bound cold archive", async () => {
+  const lab = harness();
+  lab.state.messages = [{ id: "m0", role: "user", text: "Curate memory." }];
+  await lab.fleet.memory(parentID, undefined, { key: "style", text: "Prefer short reports." });
+  await lab.fleet.memory(parentID, "app", { key: "deploy", text: "Use the release checklist." });
+  await lab.fleet.memory(parentID, "app", { key: "temporary", text: "Wait for the fixture fix.", tier: "perishable" });
+  const operator = await lab.fleet.memory(parentID, undefined) as { key: string; text: string; tier: string }[];
+  assert.equal(operator.find(({ key }) => key === "style")!.tier, "pinned");
+  assert.doesNotMatch(operator.find(({ key }) => key === "style")!.text, /<!--/);
+  const project = await lab.fleet.memory(parentID, "app") as { key: string; text: string; tier: string }[];
+  assert.match(project.find(({ key }) => key === "deploy")!.text, new RegExp(`<!--a:${day(0)}-->`));
+  assert.match(project.find(({ key }) => key === "temporary")!.text, new RegExp(`<!--p:${day(0)}-->`));
+
+  lab.data.set("memory/project/app/stale", projectNote("stale", `Old release fact. <!--a:${day(-40)}-->`));
+  lab.data.set("memory/project/app/short", projectNote("short", `Temporary fact. <!--p:${day(-8)}-->`));
+  lab.data.set("memory/project/app/legacy", projectNote("legacy", "Unmarked project knowledge."));
+  lab.data.set("memory/project/app/keep", projectNote("keep", `Durable fact. <!--P-->`));
+  const first = await lab.fleet.completeSweep(parentID, "m0");
+  assert.deepEqual(first.archived.map(({ key, reason }: { key: string; reason: string }) => [key, reason]).sort(), [
+    ["short", "unreinforced 8d"],
+    ["stale", "unreinforced 40d"],
+  ]);
+  assert.ok(!lab.data.has("memory/project/app/stale"));
+  assert.ok(!lab.data.has("memory/project/app/short"));
+  assert.match((lab.data.get("memory/project/app/legacy") as { text: string }).text, /<!--g-->/);
+  const second = await lab.fleet.completeSweep(parentID, "m0");
+  assert.deepEqual(second.archived.map(({ key, reason }: { key: string; reason: string }) => [key, reason]),
+    [["legacy", "legacy-unvalidated"]]);
+  const archive = await lab.fleet.memory(parentID, "app", undefined, true) as unknown as { key: string; reason: string }[];
+  assert.deepEqual(new Set(archive.map(({ key }) => key)), new Set(["stale", "short", "legacy"]));
+  assert.ok((await lab.fleet.stowBudget(parentID)).estimatedTokens > 0);
+});
+
+test("reinforcement requires named evidence and resets the tier clock", async () => {
+  const lab = harness();
+  lab.state.messages = [{ id: "m0", role: "user", text: "Curate memory." }];
+  lab.data.set("memory/project/app/old", projectNote("old", `Still true. <!--a:${day(-45)}-->`));
+  await assert.rejects(lab.fleet.completeSweep(parentID, "m0", [], [], [{ project: "app", key: "old", evidence: " " }]));
+  const receipt = await lab.fleet.completeSweep(parentID, "m0", [], [], [
+    { project: "app", key: "old", evidence: "Exercised in this session's fixture." },
+  ]);
+  assert.deepEqual(receipt.archived, []);
+  assert.match((lab.data.get("memory/project/app/old") as { text: string }).text, new RegExp(`<!--a:${day(0)}-->`));
+  assert.equal(receipt.actions.find(({ key }: { key: string }) => key === "old")?.action, "rewritten");
+});
+
+test("pass-horizon decay and oldest-first budget archival are deterministic", async () => {
+  const lab = harness({}, { passHorizon: true, budget: 1_000 });
+  lab.state.messages = [{ id: "m0", role: "user", text: "Curate memory." }];
+  lab.data.set("memory/project/app/pass", projectNote("pass", `Repeated fact. <!--a:${day(-1)}/9-->`));
+  const receipt = await lab.fleet.completeSweep(parentID, "m0");
+  assert.deepEqual(receipt.archived.map(({ key, reason }: { key: string; reason: string }) => [key, reason]),
+    [["pass", "unreinforced 10p"]]);
+
+  const old = projectNote("old", `Old current fact. <!--a:${day(-5)}-->`);
+  const newer = projectNote("newer", `New current fact. <!--a:${day(0)}-->`);
+  const pinned = projectNote("pinned", "Pinned current fact. <!--P-->");
+  const budget = noteCost(newer) + noteCost(pinned);
+  const small = harness({}, { budget });
+  small.state.messages = [{ id: "m0", role: "user", text: "Curate memory." }];
+  small.data.set("memory/project/app/old", old);
+  small.data.set("memory/project/app/newer", newer);
+  small.data.set("memory/project/app/pinned", pinned);
+  const trimmed = await small.fleet.completeSweep(parentID, "m0");
+  assert.deepEqual(trimmed.archived.map(({ key, reason }: { key: string; reason: string }) => [key, reason]),
+    [["old", "budget oldest-first"]]);
+  assert.equal(trimmed.budget.overBudget, false);
+
+  const floor = harness({}, { budget: noteCost(pinned) - 1 });
+  floor.state.messages = [{ id: "m0", role: "user", text: "Curate memory." }];
+  floor.data.set("memory/project/app/pinned", pinned);
+  const constrained = await floor.fleet.completeSweep(parentID, "m0");
+  assert.equal(constrained.budget.overBudget, true);
+  assert.deepEqual(constrained.budget.floor, [{ scope: "app", key: "pinned", tier: "pinned", reason: "pinned" }]);
+});
+
+test("project memory cascades into its own worker prompt without another project's notes", async () => {
+  const lab = harness();
+  lab.data.set("memory/operator/style", { key: "style", text: "Prefer short reports.", updatedAt: Date.now() });
+  lab.data.set("memory/project/app/release", projectNote("release", `Use the release checklist. <!--a:${day(0)}-->`));
+  lab.data.set("memory/project/other/secret", projectNote("secret", `OTHER_PROJECT_MEMORY <!--a:${day(0)}-->`));
+  const id = await lab.start();
+  const prompt = [...lab.inbox.values()].find((entry) => entry.id === id)!.text;
+  assert.match(prompt, /Firstmate project memory for app/);
+  assert.match(prompt, /Use the release checklist/);
+  assert.match(prompt, /Prefer short reports/);
+  assert.doesNotMatch(prompt, /OTHER_PROJECT_MEMORY/);
+});
+
+test("an annotatable review artifact exports feedback that routes to the exact worker", async () => {
+  const lab = harness();
+  const id = await lab.start();
+  await lab.settle(id, { report: "SUMMARY first line.\nSecond line." });
+  const request = await lab.fleet.reviewArtifact(parentID, id, "/artifacts");
+  const artifact = (request.operation as { artifact: string }).artifact;
+  assert.equal((await lab.approve(request)).state, "applied");
+  const path = `/artifacts/firstmate-review-${id}-${artifact}.html`;
+  const html = lab.state.artifacts.get(path)!;
+  assert.match(html, /Firstmate review artifact/);
+  assert.match(html, /fleet_feedback_import/);
+  assert.match(html, /SUMMARY first line/);
+  lab.state.files.set("/annotations.json", JSON.stringify({
+    taskID: id, artifact,
+    annotations: [{ line: 1, quote: "SUMMARY first line.", comment: "Clarify the release note." }],
+  }));
+  const imported = await lab.fleet.importAnnotations(parentID, id, "/annotations.json");
+  assert.equal(imported.imported, 1);
+  const feedback = imported.feedback as { source: string; text: string }[];
+  assert.deepEqual(feedback.map(({ source, text }) => [source, text]), [
+    [`Review artifact ${artifact} line 1`, "> SUMMARY first line.\nClarify the release note."],
+  ]);
+  const route = await lab.fleet.routeFeedback(parentID, id);
+  await lab.approve(route);
+  const delivered = [...lab.inbox.values()].filter((entry) => entry.id === id && entry.text.includes("Clarify the release note."));
+  assert.equal(delivered.length, 1);
+  lab.state.files.set("/wrong.json", JSON.stringify({ taskID: "ses_other", artifact, annotations: [] }));
+  await assert.rejects(lab.fleet.importAnnotations(parentID, id, "/wrong.json"), /does not belong/);
 });

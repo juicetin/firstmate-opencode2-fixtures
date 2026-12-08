@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { OpenCodeClient } from "@opencode/client";
@@ -115,6 +115,31 @@ test("memory, report review, plugin upgrade and rollback keep custody on a real 
     assert.ok(JSON.stringify(await client.session.context({ sessionID: String(task.id) })).includes("REVIEW_MARKER"));
     assert.equal((await call("fleet_status", { id: task.id })).status, "complete");
   }, 20_000);
+
+  const artifactDirectory = process.env.FIRSTMATE_REVIEW_ARTIFACT_DIR ?? lab.root;
+  const artifactRequest = await call("fleet_review_artifact", { id: task.id, directory: artifactDirectory });
+  const artifact = (artifactRequest.operation as { artifact: string }).artifact;
+  await approve(artifactRequest);
+  const artifactPath = join(artifactDirectory, `firstmate-review-${task.id}-${artifact}.html`);
+  const html = await readFile(artifactPath, "utf8");
+  assert.match(html, /Firstmate review artifact/);
+  assert.match(html, /fleet_feedback_import/);
+  assert.match(html, /Export annotations JSON/);
+  const annotationPath = join(lab.root, "annotations.json");
+  await writeFile(annotationPath, JSON.stringify({
+    taskID: task.id, artifact,
+    annotations: [{ line: 1, quote: "Fixture turn settled.", comment: "ARTIFACT_MARKER clarify the outcome." }],
+  }));
+  const imported = await call("fleet_feedback_import", { id: task.id, path: annotationPath });
+  assert.equal(imported.imported, 1);
+  await approve(await call("fleet_feedback_route", { id: task.id }));
+  await eventually(async () => {
+    assert.ok(JSON.stringify(await client.session.context({ sessionID: String(task.id) })).includes("ARTIFACT_MARKER"));
+    assert.equal((await call("fleet_status", { id: task.id })).status, "complete");
+  }, 20_000);
+  const budget = await call("fleet_stow_budget");
+  assert.ok(Number(budget.budget) > 0);
+  assert.equal(typeof budget.overBudget, "boolean");
 
   await approve(await call("fleet_upgrade_drain"));
   assert.equal(await supervised(), 0);

@@ -4,7 +4,8 @@ import { promisify } from "node:util";
 const execute = promisify(execFile);
 
 export async function command(directory: string, program: string, args: string[], timeout = 20_000): Promise<string> {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  // Go and some Node CLIs trust PWD over the actual working directory.
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0", PWD: directory };
   for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE"] as const) {
     delete env[key];
   }

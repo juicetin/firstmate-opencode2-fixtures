@@ -43,7 +43,10 @@ export async function inspectPipeline(worker: WorkerRecord, runID?: string): Pro
   if (record.error && !["failed", "cancelled"].includes(String(record.outcome))) {
     throw new Error(`Pipeline status unavailable: ${JSON.stringify(record.error)}`);
   }
-  if (record.current_branch !== branch) throw new Error("The pipeline status is not scoped to the recorded branch.");
+  // AXI omits current_branch while a run is active; the run's own branch is checked below.
+  if (record.current_branch !== undefined && record.current_branch !== branch) {
+    throw new Error("The pipeline status is not scoped to the recorded branch.");
+  }
   if (!record.run && !runID && record.runs_on_current_branch === 0) return;
   const run = Schema.decodeUnknownSync(runInfo)(record.run);
   if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(run.id) || (runID && run.id !== runID)) {
@@ -104,7 +107,8 @@ export async function drivePipeline(worker: WorkerRecord, drive: PipelineDrive):
     return { run, gate: { step: gate.step, findings: gate.findings ?? [] } };
   }
   if (typeof response.outcome !== "string") throw new Error("Validation driver returned without a decision or outcome; reattach the exact run.");
-  if (response.outcome === "checks-passed" && (run.pushedHead !== run.head || !run.pr || run.pr !== reported.pr)) {
+  if (response.outcome === "checks-passed" && (
+    (run.pushedHead !== undefined && run.pushedHead !== run.head) || !run.pr || run.pr !== reported.pr)) {
     throw new Error("The checks-passed response does not match the recorded pushed head and pull request.");
   }
   return { run, outcome: response.outcome };

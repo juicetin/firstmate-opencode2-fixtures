@@ -14,6 +14,7 @@ export interface WorkerRecord {
   repoRoot: string;
   task: string;
   evidence?: string;
+  memory?: string;
   model?: ModelSelection;
   contract?: { project: string; kind: "ship" | "scout"; mode: Mode; issues?: readonly string[] };
   slug: string;

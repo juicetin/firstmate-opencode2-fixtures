@@ -1,13 +1,13 @@
 # Firstmate for OpenCode 2
 
 Firstmate coordinates Git work through an OpenCode 2.4.5 liaison and native child sessions.
-The [fleet pilot](docs/operator.md) gives one liaison in a neutral directory a project registry, backlog, worker controls, and native decisions.
-The [parity inventory](docs/parity.md) tracks the workflows that still prevent a legacy installation from switching.
+The [fleet operator surface](docs/operator.md) gives one liaison in a neutral directory a project registry, backlog, worker controls, native decisions, tiered memory, and review artifacts.
+The [parity inventory](docs/parity.md) records the exercised workflows and the boundaries that still keep an existing installation on its legacy path.
 
-## Fleet pilot
+## Fleet operation
 
 Follow the [operator setup](docs/operator.md#configure-one-fleet-liaison) to bind one neutral session and register projects.
-Read the [migration and rollback boundary](docs/operator.md#migration-and-rollback) before giving the pilot responsibility for real work.
+Read the [migration and rollback boundary](docs/operator.md#migration-and-rollback) before giving the fleet responsibility for real work.
 
 ## Single-project setup
 
@@ -60,4 +60,8 @@ The integration command starts its own OpenCode 2.4.5 servers on loopback with i
 It drives both the original worker tools and a neutral liaison across two independent Git repositories through the published client.
 Set `FIRSTMATE_TEST_OPENCODE` to use a specific 2.4.5 binary.
 The [CI workflow](.github/workflows/ci.yml) runs typechecking and both suites on pull requests, with OpenCode installed from the pinned CLI package.
+
+The live acceptance tests are opt-in because they create and delete real branches and pull requests in an explicitly authorized fixture repository.
+Set `FIRSTMATE_LIVE_GITHUB=1` for direct-PR delivery, `FIRSTMATE_LIVE_PIPELINE=1` for the real no-mistakes cycle, and `FIRSTMATE_LIVE_POLICY=1` for GitHub policy boundaries.
+They default to `juicetin/firstmate-opencode2-fixtures`; override with `FIRSTMATE_LIVE_GITHUB_REPO` and `FIRSTMATE_LIVE_GITHUB_ORIGIN` only for another authorized fixture.
 See [architecture](docs/architecture.md) and [API verification](docs/api-verification.md).

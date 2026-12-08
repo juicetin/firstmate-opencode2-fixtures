@@ -2,6 +2,8 @@
 
 Fleet mode binds a single root `liaison` session at a neutral location.
 `src/domain/fleet.ts` owns project policy, task intake, correlated forms, posture, and validation-run custody.
+`src/domain/memory.ts` owns tier markers, decay, the startup budget and cold-archive curation.
+`src/review/artifact.ts` renders the standalone annotatable review artifact.
 It selects `Workers` using the exact authorized project's native ID and canonical checkout.
 Single-project mode still exposes the four original tools to a root `liaison` at the canonical checkout.
 A worker session has its own native transcript and runs at the recorded worktree location.
@@ -57,7 +59,9 @@ Avoid concurrent manual Git operations on the target checkout while landing.
 
 ## Fleet boundaries
 
-Fleet storage holds project bindings, queued tasks, approvals, feedback, memory, and validation receipts; OpenCode owns the actual sessions and forms.
+Fleet storage holds project bindings, queued tasks, approvals, feedback, tiered memory, cold-archive records, and validation receipts; OpenCode owns the actual sessions and forms.
+Stow reinforcement is a recorded operator assertion with independent evidence, not a side effect of reading memory.
+A completed sweep curates every registered scope under the one fleet budget and records the per-project cascade that a later worker prompt carries.
 An exact task ID doubles as its reserved native session ID.
 OpenCode 2.4.5 initially places a new child in its parent's location, so Firstmate moves it and verifies project, worktree and parent before admitting input.
 An interrupted create resumes from the reserved record.
@@ -70,6 +74,7 @@ The plugin stores notices before replay boundaries and uses stable native messag
 
 Git handles ref and ancestry proof.
 The GitHub adapter uses the existing `gh-axi` transport and binds a direct merge to the verified pull head.
+Because `gh-axi` flattens a rules 403, a raw `gh api` read classifies only the plan-without-branch-rules body; every other unreadable rules response still refuses.
 GitHub's synchronous endpoint does not bind the base in that request, so the adapter rereads the base and review before submission and confirms the result afterward.
 The no-mistakes adapter uses its existing AXI CLI, stores exact gates and outcomes, and reattaches to the daemon after an interrupted drive.
 These external adapters do not introduce a fleet polling service.

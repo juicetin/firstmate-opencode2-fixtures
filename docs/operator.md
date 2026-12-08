@@ -54,6 +54,10 @@ Repeat the same key and bytes if admission was interrupted.
 For a scout, read its retained report and use `fleet_promote` to approve a new ship.
 The scout's native agent is read-only and the plugin retires its worktree after retaining a report from a clean, unchanged checkout.
 Use `fleet_handoff` to open a native form with a settled report; any text you enter is retained as feedback.
+Use `fleet_review_artifact` to approve a standalone HTML artifact in an explicit absolute directory, annotate report lines in a browser, and export its annotation JSON.
+`fleet_feedback_import` records that JSON as feedback evidence for the exact task, and `fleet_feedback_route` sends the exact recorded text only after approval.
+The artifact is self-contained and local; it needs no external identity.
+Lavish capture remains an authenticated external integration: it requires the existing `lavish-axi` browser session and its process-event route, so use the legacy `/lavish-url` path when that surface is required.
 Use `fleet_feedback_ingest` to retain the reviews and line comments of a task's pull request, and `fleet_feedback` for other evidence and its source.
 Pull request text is untrusted external input, so ingesting it only records evidence with its review or comment ID and location.
 `fleet_feedback_route` opens a native form showing the exact text; only your approval sends it to that worker.
@@ -69,6 +73,9 @@ Use the task detail in `fleet_status` to inspect its branch, exact HEAD, worktre
 - **Direct-PR:** Use `fleet_publish` to approve publication of the reviewed head.
   `fleet_forge` refreshes the actual GitHub review and checks before landing.
   GitHub rule and check reads require repository permissions; unreadable rules, omitted required checks, drafts, conflicts, and merge queues refuse automatic submission.
+  GitHub reports a private repository on a plan without branch rules as a 403; this adapter treats only that specific product boundary as proof that no merge-queue rule exists.
+  OpenCode supplies no authenticated forge-webhook identity or delivery stream, and a merge-queue entry can complete after the authority that requested it.
+  Those boundaries, and attended `--allow-red`/`--allow-missing` waivers with an administrator bypass, stay with the existing `fm-pr-merge.sh` operator path rather than being simulated here.
 - **No-mistakes:** Use `fleet_validate` to approve a pipeline start for the reviewed head.
   The external `no-mistakes` installation must already be initialized for the project and run its own validation workers.
   Review each held gate and use `fleet_validate_answer` to propose its exact approval or fix selection.
@@ -103,13 +110,21 @@ Workers keep the base recorded when they started, so a sibling whose base has si
 - **Bearings:** Ask for fleet status across projects and use its cursor to read older tasks.
   Request the recent decision view with GitHub enrichment explicitly enabled.
 - **Ahoy:** Use `fleet_ahoy` for recent decisions, pending forms, and retained outcomes.
-- **Stow:** Use `fleet_stow` to save a keyed operator or project note and keep a copy of the preceding revision when it changes.
-  Before a reset, `fleet_stow_sweep` returns up to 100 unswept liaison messages with open records and memory.
-  File follow-up work, then complete the sweep with its `through` position, notes and any records left open; repeat while messages remain.
+- **Stow:** Use `fleet_stow` to save a keyed operator or project note, list live notes, or read the cold archive with `archive: true`.
+  Operator notes default to `pinned`; project notes default to `aging`; an explicit `tier` or an existing `<!--a:…-->`, `<!--p:…-->`, `<!--P-->` or `<!--g-->` marker selects the legacy clock.
+  Aging entries go stale after 30 days, perishable entries after 7 days, and the optional pass horizon adds 10 and 3 unreinforced passes respectively.
+  Set the fleet plugin's `fleet_memory_budget` (estimated tokens, default 7500) and `fleet_memory_pass_horizon` options in the same plugin configuration as the fleet identity.
+  `fleet_stow_budget` reports the per-scope estimate, the total, and the pinned or legacy-grace floor.
+  Before a reset, `fleet_stow_sweep` returns up to 100 unswept liaison messages with open records, memory, and the budget.
+  Complete the sweep with its `through` position, notes, records left open, and `reinforced` entries that name independent session evidence for each refreshed tier clock.
+  The pass archives stale or unvalidated entries into the append-only cold tier with provenance, archives the oldest eligible aging entries when over budget, and never archives pinned or pending-grace entries automatically.
+  A pass that cannot reach the budget reports the remaining shortfall and floor instead of claiming success.
+  Repeat while messages remain.
   Compacted history appears only as OpenCode's compaction summary.
   A provider compaction hides that history from the sweep; the entry says so and the receipt lists it under `unreadable`.
   `fleet_memory_import` proposes the list entries of an existing Markdown memory file and reports how many other lines it skips.
-  Operator notes are loaded into the liaison's context.
+  Operator notes are loaded into the liaison's context, and the cascade adds each registered project's notes to its own workers' prompts without crossing project boundaries.
+  Remote secondmate and remote-lead cascades stay with the legacy Stow path because this fleet has no cross-home transport.
 - **Quiet:** Approve quiet posture to keep routine successful notices in status rather than in the conversation.
   Attended decisions stay available.
 - **Away:** Approve away posture to keep routine notices in status and suspend attended publication, validation decisions and registry changes.
@@ -150,6 +165,7 @@ Save the exact plugin revision and OpenCode configuration, and back up that serv
 Validate the new revision against the [pinned integration suite](../README.md#verify) in isolation before using it with existing records.
 Leave the same neutral path, liaison ID, data directory and plugin package identity in place.
 After restarting, `fleet_upgrade_resume` lists every difference from the drained record; approving it reopens the fleet and schedules supervision again.
+`tests/integration/upgrade.test.ts` rehearses this between two versioned release directories with a held validation gate, then drains again, restores the earlier release, and rereads the exact head, worktree, run, gate, pending decisions and supervision schedule before resuming.
 To return to the previous revision, drain, restore its files, restart and resume the same way.
 
 To roll back the trial, stop new dispatch and finish, recover, or explicitly hand off its active tasks through their current owners.

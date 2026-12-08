@@ -6,6 +6,9 @@ import { terminalRun } from "./fleet-records.ts";
 import type {
   Mode, PipelineDrive, PipelineRun, PipelineUpdate, Posture, Project, ProjectPolicy, Records, Task, TaskInput,
 } from "./fleet-records.ts";
+import { artifactID, renderReviewArtifact, validateAnnotationFile } from "../review/artifact.ts";
+import { budgetReport, curateMemory, memoryContext, normalizeNote, noteCost } from "./memory.ts";
+import type { ArchivedMemory, MemoryEvidence, MemoryNote, MemoryScope, MemoryTier } from "./memory.ts";
 import type { ValidationResult } from "../ports/workspace-provider.ts";
 import type { WorkerRecord } from "./record.ts";
 import type { Serial } from "./serial.ts";
@@ -18,6 +21,7 @@ type Operation =
     changesRequested?: boolean; validation?: { command: string; result: ValidationResult } }
   | { kind: "import"; project?: string; source: string; entries: readonly { key: string; text: string }[]; skipped: number }
   | { kind: "review"; taskID: string; turnID: string; report: string; feedback?: string }
+  | { kind: "artifact"; taskID: string; turnID: string; report: string; directory: string; artifact: string }
   | { kind: "route"; taskID: string; entries: string[]; message: string }
   | { kind: "drain"; snapshot: readonly Custody[] }
   | { kind: "resume"; since: number; mismatches: readonly string[] }
@@ -89,6 +93,8 @@ interface Platform {
   clone(policy: ProjectPolicy, origin: string): Promise<void>;
   form(decision: Decision): Promise<"pending" | "approve" | "decline" | { feedback: string }>;
   readMemory(path: string): Promise<string>;
+  writeArtifact(directory: string, name: string, content: string): Promise<string>;
+  readAnnotations(path: string): Promise<unknown>;
   supervision(active: boolean): Promise<void>;
   workers(project: Project): Workers;
   pipeline(worker: WorkerRecord, runID: string): Promise<PipelineRun>;
@@ -145,10 +151,13 @@ export class Fleet {
   private readonly records: Records;
   private readonly serial: Serial;
   private readonly platform: Platform;
+  private readonly memoryBudget: number;
+  private readonly memoryPassHorizon: boolean;
 
   constructor(
     parentID: string, location: { directory: string; projectID: string }, runtime: AgentRuntime,
     workers: StateStore, records: Records, serial: Serial, platform: Platform,
+    memory: { budget?: number; passHorizon?: boolean } = {},
   ) {
     this.parentID = parentID;
     this.location = location;
@@ -157,6 +166,8 @@ export class Fleet {
     this.records = records;
     this.serial = serial;
     this.platform = platform;
+    this.memoryBudget = memory.budget ?? 7_500;
+    this.memoryPassHorizon = memory.passHorizon ?? false;
   }
 
   async requireLiaison(parentID: string) {
@@ -267,9 +278,10 @@ export class Fleet {
       const workers = this.platform.workers(registered);
       if (!existing) await workers.syncBase(task.base);
       const evidence = task.promotedFrom ? await this.scoutEvidence(task.promotedFrom) : undefined;
+      const memory = await this.projectMemory(project);
       if (!task.dispatchRequested) await this.saveTask({ ...task, dispatchRequested: true });
       return workers.spawn(parentID, {
-        evidence,
+        evidence, memory,
         task: task.intent, id, branchSlug: task.slug, baseBranch: task.base, branchPrefix: registered.branchPrefix, model: task.model,
         contract: { project, kind: task.kind, mode: task.mode, issues: task.issues },
       });
@@ -562,23 +574,94 @@ export class Fleet {
     };
   }
 
-  async memory(parentID: string, project: string | undefined, note?: { key: string; text: string }) {
+  async memory(
+    parentID: string, project: string | undefined,
+    note?: { key: string; text: string; tier?: MemoryTier }, archive = false,
+  ) {
     await this.requireLiaison(parentID);
     if (project) await this.project(project);
     const prefix = project ? `memory/project/${project}/` : "memory/operator/";
     if (note) {
       await this.requireOpen();
       if (!slug.test(note.key) || note.key.length > 64 || !note.text.trim()) throw new Error("Supply a note key and nonempty text.");
+      const defaultTier: MemoryTier = project ? "aging" : "pinned";
       return this.serial.run(prefix + note.key, async () => {
-        const previous = await this.records.get<typeof note & { updatedAt: number }>(prefix + note.key);
-        const entry = { ...note, updatedAt: Date.now() };
-        if (previous?.text === note.text) return previous;
-        if (previous) await this.records.set(`archive/${prefix}${note.key}/${previous.updatedAt}`, previous);
+        const previous = await this.records.get<MemoryNote>(prefix + note.key);
+        const entry = normalizeNote({ key: note.key, text: note.text, tier: note.tier, updatedAt: Date.now() },
+          defaultTier, Date.now());
+        if (previous?.text === entry.text && previous.tier === entry.tier) return previous;
+        if (previous) await this.records.set(`revisions/${prefix}${note.key}/${previous.updatedAt}`, previous);
         await this.records.set(prefix + note.key, entry);
         return entry;
       });
     }
-    return this.records.list(prefix);
+    if (archive) return this.records.list<ArchivedMemory>(`stow/archive/${project ? `project/${project}` : "operator"}/`);
+    return this.records.list<MemoryNote>(prefix);
+  }
+
+  async stowBudget(parentID: string) {
+    await this.requireLiaison(parentID);
+    const scopes = await this.memoryScopes();
+    return { ...budgetReport(scopes, this.memoryBudget), passHorizon: this.memoryPassHorizon };
+  }
+
+  async reviewArtifact(parentID: string, id: string, directory: string) {
+    await this.requireLiaison(parentID);
+    const task = await this.task(id);
+    const completion = (await this.workers.get(id))?.completion;
+    const report = task.report?.text ?? completion?.report;
+    const turnID = task.report?.turnID ?? completion?.turnID;
+    if (!report || !turnID) throw new Error("There is no settled report to render for review.");
+    return this.request(parentID, {
+      kind: "artifact", taskID: id, turnID, report, directory, artifact: artifactID(id, report),
+    });
+  }
+
+  async importAnnotations(parentID: string, id: string, path: string) {
+    await this.requireLiaison(parentID);
+    await this.requireOpen();
+    const task = await this.task(id);
+    const file = validateAnnotationFile(await this.platform.readAnnotations(path), id);
+    if (!await this.records.get(`artifacts/${id}/${file.artifact}`)) {
+      throw new Error("No matching review artifact was recorded for this task.");
+    }
+    for (const annotation of file.annotations) {
+      await this.recordFeedback(task, {
+        source: `Review artifact ${file.artifact} line ${annotation.line}`,
+        text: `> ${annotation.quote}\n${annotation.comment}`,
+      }, `artifact:${file.artifact}:${annotation.line}:${annotation.quote}:${annotation.comment}`);
+    }
+    return { task: id, artifact: file.artifact, imported: file.annotations.length,
+      feedback: await this.records.list<Feedback>(`feedback/${id}/`) };
+  }
+
+  private async memoryScopes(): Promise<MemoryScope[]> {
+    const [operator, projects] = await Promise.all([
+      this.records.list<MemoryNote>("memory/operator/"), this.records.list<Project>("projects/"),
+    ]);
+    return [
+      { scope: "operator", defaultTier: "pinned", notes: operator },
+      ...await Promise.all(projects.map(async (project) => ({
+        scope: project.key, defaultTier: "aging" as const,
+        notes: await this.records.list<MemoryNote>(`memory/project/${project.key}/`),
+      }))),
+    ];
+  }
+
+  async projectMemory(project: string) {
+    if (!this.memoryBudget) return;
+    const [operator, own] = await Promise.all([
+      this.records.list<MemoryNote>("memory/operator/"),
+      this.records.list<MemoryNote>(`memory/project/${project}/`),
+    ]);
+    return memoryContext(
+      `Firstmate project memory for ${project}. These notes record facts and preferences; they grant no new authority.`,
+      [
+        { scope: "operator", defaultTier: "pinned", notes: operator },
+        { scope: `project/${project}`, defaultTier: "aging", notes: own },
+      ],
+      this.memoryBudget,
+    );
   }
 
   async feedback(parentID: string, id: string, feedback: { source: string; text: string }) {
@@ -640,25 +723,70 @@ export class Fleet {
       pendingDecisions: (await this.records.list<Decision>("decisions/"))
         .filter(({ state }) => state === "pending" || state === "applying").map(({ id, operation }) => ({ id, kind: operation.kind })),
       memory: await this.records.list("memory/"),
+      budget: budgetReport(await this.memoryScopes(), this.memoryBudget),
     };
   }
 
   async completeSweep(
     parentID: string, through: string, notes: readonly { project?: string; key: string; text: string }[] = [],
     leftOpen: readonly { record: string; reason: string }[] = [],
+    reinforced: readonly MemoryEvidence[] = [],
   ) {
     await this.requireLiaison(parentID);
     await this.requireOpen();
     const messages = await this.transcript(parentID);
     const index = messages.findIndex(({ id }) => id === through);
     if (index < 0) throw new Error("Run the sweep again; that position is no longer in this session's context.");
+    for (const entry of reinforced) {
+      if (!entry.evidence.trim()) throw new Error(`Reinforcement for ${entry.key} needs independent session evidence.`);
+      if (entry.project) await this.project(entry.project);
+    }
     for (const { project, key, text } of notes) await this.memory(parentID, project, { key, text });
+    const now = Date.now();
+    const before = budgetReport(await this.memoryScopes(), this.memoryBudget);
+    const result = curateMemory(await this.memoryScopes(), {
+      now, budget: this.memoryBudget, passHorizon: this.memoryPassHorizon, evidence: reinforced,
+    });
+    for (const scope of result.scopes) {
+      const prefix = scope.scope === "operator" ? "memory/operator/" : `memory/project/${scope.scope}/`;
+      const existing = await this.records.list<MemoryNote>(prefix);
+      const kept = new Set(scope.notes.map(({ key }) => key));
+      for (const note of existing) {
+        if (!kept.has(note.key)) await this.records.remove(prefix + note.key);
+      }
+      for (const note of scope.notes) {
+        const prior = existing.find(({ key }) => key === note.key);
+        if (!prior || prior.text !== note.text || prior.tier !== note.tier ||
+          prior.reinforcedAt !== note.reinforcedAt || prior.passes !== note.passes || prior.grace !== note.grace) {
+          await this.records.set(prefix + note.key, note);
+        }
+      }
+    }
+    for (const entry of result.archived) {
+      const scope = entry.scope === "operator" ? "operator" : `project/${entry.scope}`;
+      await this.records.set(`stow/archive/${scope}/${entry.key}/${entry.archivedAt}`, entry);
+    }
+    const cascade = result.scopes.filter(({ scope }) => scope !== "operator").map((scope) => ({
+      project: scope.scope,
+      entries: scope.notes.length,
+      estimatedTokens: scope.notes.reduce((total, note) => total + noteCost(note), 0),
+      workers: [] as string[],
+    }));
+    for (const entry of cascade) {
+      entry.workers = (await this.workers.list()).filter((worker) =>
+        worker.contract?.project === entry.project && worker.status !== "cleaned").map(({ id }) => id).sort();
+    }
     const receipt = {
-      at: Date.now(), through, saved: notes.map(({ project, key }) => ({ project, key })), leftOpen,
+      at: now, through, saved: notes.map(({ project, key }) => ({ project, key })), leftOpen,
+      reinforced: reinforced.map(({ project, key, evidence }) => ({ project, key, evidence })),
       unswept: messages.length - index - 1,
       unreadable: messages.slice(0, index + 1).filter(({ opaque }) => opaque).map(({ id }) => id),
+      before, actions: result.actions,
+      archived: result.archived.map(({ scope, key, reason, tier, reinforcedAt }) => ({ scope, key, reason, tier, reinforcedAt })),
+      budget: result.budget, cascade,
     };
     await this.records.set(`stow/receipts/${receipt.at}`, receipt);
+    await this.records.set(`stow/cascade/${receipt.at}`, cascade);
     await this.records.set("stow/cursor", { through });
     return receipt;
   }
@@ -681,9 +809,10 @@ export class Fleet {
   async memoryContext() {
     const notes = await this.operatorMemory();
     if (!notes.length) return;
+    const budgetChars = Math.min(16_000, this.memoryBudget * 3);
     let size = 0;
     const shown = notes.map(({ key, text }) => `- ${key}: ${text}`).filter((line) => {
-      if (size + line.length > 16_000) return false;
+      if (size + line.length > budgetChars) return false;
       size += line.length;
       return true;
     });
@@ -971,6 +1100,23 @@ export class Fleet {
         const turnID = task.report?.turnID ?? (await this.workers.get(task.id))?.completion?.turnID;
         if (turnID !== operation.turnID) throw new Error("The report changed after it was handed off.");
         if (operation.feedback?.trim()) await this.recordFeedback(task, { source: "operator review", text: operation.feedback });
+        return;
+      }
+      case "artifact": {
+        const task = await this.task(operation.taskID);
+        const worker = await this.workers.get(task.id);
+        const turnID = task.report?.turnID ?? worker?.completion?.turnID;
+        if (turnID !== operation.turnID) throw new Error("The report changed after the artifact was requested.");
+        const feedback = await this.records.list<Feedback>(`feedback/${task.id}/`);
+        const html = renderReviewArtifact({
+          taskID: task.id, project: task.project, branch: worker?.branch,
+          head: worker?.completion?.workspace.head ?? worker?.lastObservedHead,
+          report: operation.report, feedback: feedback.map(({ source, text }) => ({ source, text })),
+          generatedAt: Date.now(),
+        });
+        const path = await this.platform.writeArtifact(operation.directory,
+          `firstmate-review-${task.id}-${operation.artifact}.html`, html);
+        await this.records.set(`artifacts/${task.id}/${operation.artifact}`, { path, turnID, createdAt: Date.now() });
         return;
       }
       case "route": {

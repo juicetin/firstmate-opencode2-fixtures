@@ -1,10 +1,12 @@
 {
   "name": "firstmate-opencode2",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "exports": "./.opencode/plugins/firstmate.ts",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/unit/*.test.ts",
