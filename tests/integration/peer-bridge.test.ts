@@ -463,7 +463,7 @@ test("P15.08 slow, unavailable and remote peers stay unknown/deferred while othe
     const config = await lab.readConfig();
     await rm(config.peers["lawy-privacy"].home, { recursive: true, force: true });
     await lab.writeConfig((current) => {
-      current.peers["lawy-oauth"].delay_ms = 5_000;
+      current.peers["lawy-oauth"].delay_ms = 15_000;
       current.peers["lawy-oauth"].transport = "agent";
       current.peers["lawy-statecharts"].transport = "agent";
       current.peers["remote-cascade"] = {
@@ -474,10 +474,16 @@ test("P15.08 slow, unavailable and remote peers stay unknown/deferred while othe
       };
     });
     const before = identitySnapshot(await lab.snapshot());
-    const bridge = lab.bridge(undefined, 200);
+    const store = lab.memoryRecords();
+    const discovery = await lab.bridge(store).describe({ probe: false });
+    assert.equal(discovery.error?.code, "home_unavailable", JSON.stringify(discovery));
+    assert.ok(discovery.peers.some(({ peer, identity }) => peer === "lawy-oauth" && identity));
+    const timeoutMs = 2_500;
+    const bridge = lab.bridge(store, timeoutMs);
     const started = Date.now();
     const result = await bridge.cascade({
       cascadeID: "csc_p15_08", project: "lawy-agent-tool-gateway", entries: [{ key: "slow", text: "bounded" }],
+      peers: ["lawy-oauth", "lawy-privacy", "remote-cascade", "lawy-statecharts"],
     });
     const elapsed = Date.now() - started;
     assert.ok(elapsed < 8_000, `cascade took ${elapsed}ms`);
@@ -490,7 +496,7 @@ test("P15.08 slow, unavailable and remote peers stay unknown/deferred while othe
     assert.equal(result.status, "unknown");
     assert.deepEqual(identitySnapshot(await lab.snapshot()), before, "unavailable peers must not be replaced or written");
     await writeEvidence("P15.08/cascade.json", result);
-    await writeEvidence("P15.08/timing.json", { elapsedMs: elapsed, timeoutMs: 200 });
+    await writeEvidence("P15.08/timing.json", { elapsedMs: elapsed, timeoutMs });
   } finally {
     await lab.dispose();
   }

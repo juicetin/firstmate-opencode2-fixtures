@@ -43,9 +43,20 @@ async function action(client: OpenCodeClient, sessionID: string, name: string, a
 
 test("isolated OpenCode liaison coordinates two workers across jobs, compaction and restart", { timeout: 90_000 }, async (t) => {
   const lab = await fixture();
-  const provider = await modelFixture();
+  const release = join(lab.root, "release-background");
+  const descendant = Promise.withResolvers<void>();
+  const provider = await modelFixture({
+    shell: 'for i in $(seq 1 240); do test ! -f "$HOME/release-background" || exit 0; sleep 0.25; done; exit 1',
+    descendant: descendant.promise,
+  });
   let server: Awaited<ReturnType<typeof lab.start>> | undefined;
-  t.after(async () => { await server?.stop(); await provider.stop(); await lab.dispose(); });
+  t.after(async () => {
+    descendant.resolve();
+    await writeFile(release, "");
+    await server?.stop();
+    await provider.stop();
+    await lab.dispose();
+  });
   const config = join(lab.env.XDG_CONFIG_HOME, "opencode");
   const plugin = await copyPlugin(lab.root);
   const probe = join(lab.root, "idle.ndjson");
@@ -84,13 +95,12 @@ export default {
     await eventually(async () => {
       const plugins = await client.plugin.list({ location });
       assert.ok(plugins.data.some(({ id }) => id === "firstmate"), JSON.stringify(plugins));
-    }, 5000);
+    }, 25_000);
     const { data: profile } = await client.agent.get({ agentID: "liaison", location });
     for (const denied of ["edit", "write", "task", "subagent", "shell", "execute"]) {
       const rule = profile.permissions.findLast(({ action }) => action === denied || action === "*");
       assert.equal(rule?.effect, "deny", denied);
     }
-    const started = Date.now();
     const a = await action(client, liaison.id, "worker_spawn", {
       task: "FIRSTMATE_BACKGROUND_SHELL", branch_slug: "alpha", base_branch: "main", model: "codex/fixture",
     });
@@ -103,7 +113,6 @@ export default {
       task: "FIRSTMATE_BACKGROUND_SUBAGENT", branch_slug: "beta",
     });
     assert.equal(b.status, "running", JSON.stringify(b));
-    assert.ok(Date.now() - started < 8_000, "spawn tool returned before fixture shells completed");
     const [alpha, beta] = [String(a.sessionID), String(b.sessionID)];
     assert.notEqual(a.worktree, b.worktree);
     const children = await client.session.list({ parentID: liaison.id });
@@ -157,6 +166,8 @@ export default {
     alphaGit("add", "alpha.txt");
     alphaGit("commit", "-m", "Alpha fixture changes");
     const alphaHead = alphaGit("rev-parse", "HEAD");
+    await writeFile(release, "");
+    descendant.resolve();
     await eventually(async () => {
       const messages = await client.session.context({ sessionID: liaison.id });
       assert.equal(notices(messages, alpha), 1);

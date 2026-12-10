@@ -5,7 +5,7 @@ import { setTimeout } from "node:timers/promises";
 type Tool = { name: string; args: Record<string, unknown> };
 type Message = { role: string; content?: string };
 
-export async function modelFixture() {
+export async function modelFixture(background?: { shell: string; descendant: Promise<void> }) {
   const observations: { text: string; tools: string[] }[] = [];
   let turn = 0;
   const server = createServer(async (req, res) => {
@@ -32,12 +32,12 @@ export async function modelFixture() {
         calls = JSON.parse(action!.slice("FIRSTMATE_FIXTURE_ACTION ".length)) as Tool[];
       } else if (latest.includes("FIRSTMATE_BACKGROUND_SHELL") && tools.includes("shell") &&
         !request.messages.some((message) => message.role === "tool")) {
-        calls = [{ name: "shell", args: { command: "sleep 8", description: "Fixture background job", background: true } }];
+        calls = [{ name: "shell", args: { command: background?.shell ?? "sleep 8", description: "Fixture background job", background: true } }];
       } else if (latest.includes("FIRSTMATE_BACKGROUND_SUBAGENT") && tools.includes("subagent") &&
         !request.messages.some((message) => message.role === "tool")) {
         calls = [{ name: "subagent", args: { agent: "general", description: "Fixture descendant", prompt: "FIRSTMATE_FIXTURE_DESCENDANT" } }];
       } else if (latest.includes("FIRSTMATE_FIXTURE_DESCENDANT")) {
-        await setTimeout(8000);
+        await (background?.descendant ?? setTimeout(8000));
       } else if (latest.includes("FIRSTMATE_FLEET_SCOUT")) {
         await setTimeout(2500);
         output = "Scout report: use the existing release note rather than creating a second file.";

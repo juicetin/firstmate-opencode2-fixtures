@@ -17,19 +17,11 @@ Primary inputs are:
 
 ## Current blockers at a glance
 
-1. The merged OC2 `0.3.1` candidate code contains the B08/B09/B10 parser
-   hardening, but the current production main adapter does not yet contain the
-   corresponding descriptor/cascade fix. At the preparation snapshot,
-   `/data/repos/firstmate/bin/fm-peer-bridge.sh` still has SHA-256
-   `7ed64d381691be07f4766d3ad03d34b84192135f6621e8f217b0a450a23244f5`,
-   and `fm-peer-bridge-lib.sh` has
-   `644b0cee469efde0958f2e00efcac66dded61f2b5ca21a521f4341d11b8d4187`,
-   the same adapter hashes recorded before the T13 run-2 P15 failure.
-2. A separate main-firstmate worktree has a passing fixed-adapter joint proof
-   at `data/fm-peer-bridge-descriptor-contract/proof/joint-oc2-v0.3.0.log`.
-   That proof is useful evidence of the intended contract, but it is not a
-   production-adapter pass until the fix is merged and the exact merged
-   adapter passes again.
+1. The production adapter passed the focused B08/B09/B10 checks in the ROS-11 release-gate run, but all-peer discovery omitted `allow_projectless` when single-peer discovery returned `true`.
+   Run the committed P15 harness against the exact merged adapter to verify policy parity and the rest of the route.
+   The route also checks that the OC2 client consumes owned reconcile events and acknowledges the adapter cursor; `status=ok` with an ignored event batch is a failure.
+2. The historical main-firstmate fixed-adapter proof remains supporting evidence for the strict descriptor and cascade contract.
+   The committed P15 and T13 harnesses replace the unavailable run-2 test sources.
 3. `v0.3.1` is package/policy preparation only. There is no `v0.3.1` tag,
    `release/v0.3.1.json`, final artifact set, or exact-candidate `0.3.1`
    custody evidence.
@@ -53,33 +45,39 @@ mandatory even when the run-2 result is retained as precedent.
 | Probe | Existing valid evidence retained | Next-run requirement | Harness / entry point and owner |
 |---|---|---|---|
 | P01 revision/environment | `P01-environment.txt`, `P01-release-identity.json`, `P01-package.json`, release verify and suite logs | `REGEN` on exact `v0.3.1`: tag object, commit, tree, manifest/artifact hashes, plugin/package hashes, runtime/tool versions, all suites | `npm run typecheck`, `npm test`, `npm run test:integration`, `npm run test:release`, `release:verify`; OC2 plus T13 owner |
-| P02 neutral liaison isolation | `P02-isolation.json`, `P02-server.log`, `T13-rehearsal/P02-*` | `REGEN` against the candidate plugin bytes and a fresh neutral/data directory | T13 `r2-t13-rehearsal.test.ts` entry named in `T13-rehearsal-test.log`; `JOINT` harness |
-| P03 restart identity | `P03-restart-identity.json`, `P13-native-attention.json` | `REGEN` on candidate; same parent/project/path/storage and one stable attention ID | T13 rehearsal harness plus `tests/integration/fleet.test.ts`, `restart.test.ts`, `native.test.ts`; `JOINT` harness |
-| P04 project matrix | Seven per-project JSON files, `P04-negative.json`, `P04-clones-current.txt` | `REGEN` with fresh clones and a current registry/policy/remote re-read; do not copy stale heads or dirty bytes | `tests/integration/project-registry.test.ts`, `fork-publication.test.ts`, `local-landing.test.ts` and T13 clones; `JOINT` for current live registry |
+| P02 neutral liaison isolation | `P02-isolation.json`, `P02-server.log`, `T13-rehearsal/P02-*` | `REGEN` against the candidate plugin bytes and a fresh neutral/data directory | Committed T13 rehearsal below |
+| P03 restart identity | `P03-restart-identity.json`, `P13-native-attention.json` | `REGEN` on candidate; same parent/project/path/storage and one stable attention ID | Committed T13 rehearsal plus `tests/integration/restart.test.ts` and `native.test.ts` |
+| P04 project matrix | Seven per-project JSON files, `P04-negative.json`, `P04-clones-current.txt` | `REGEN` with fresh clones and a current registry/policy/remote re-read; do not copy stale heads or dirty bytes | Committed T13 rehearsal plus `tests/integration/fork-publication.test.ts` and `local-landing.test.ts`; `JOINT` for current live registry |
 | P05 repo-managed worktree | `P05-worktree-policy-test.log` | `REGEN` across dispatch, restart, recovery, promotion and cleanup on the candidate | `tests/integration/worktree-policy.test.ts`, `worktree-adapter.test.ts`; OC2 harness |
-| P06 intake/dependencies/holds | `P06-dependency-holds.json`, `P06-captain-release.json` | `REGEN`; unique IDs, enforced dependency, held dispatch refusal, exact-answer release and restart persistence | T13 rehearsal harness and `tests/integration/fleet.test.ts`; `JOINT` harness |
-| P07 scout report/promotion | `P07-scout-test.log`, `P07-scout/` report hash and promotion/cleanup records | `REGEN`; report retained before cleanup and separately authorized ship receives it | T13 rehearsal harness; `JOINT` harness |
-| P08 supervision/dedupe | `P08-supervision-restart-test.log` | `REGEN`; one alert for silent/missing/failed-check conditions, stable ID across restart, latency measured | `tests/integration/fleet.test.ts`, `workflow.test.ts`, T13 harness; `JOINT` harness |
+| P06 intake/dependencies/holds | `P06-dependency-holds.json`, `P06-captain-release.json` | `REGEN`; unique IDs, enforced dependency, held dispatch refusal, exact-answer release and restart persistence | Committed T13 rehearsal |
+| P07 scout report/promotion | `P07-scout-test.log`, `P07-scout/` report hash and promotion/cleanup records | `REGEN`; report retained before cleanup and separately authorized ship receives it | Committed T13 rehearsal |
+| P08 supervision/dedupe | `P08-supervision-restart-test.log` | `REGEN`; one alert for silent/missing/failed-check conditions, stable ID across restart, latency measured | Committed T13 rehearsal plus `tests/integration/workflow.test.ts` |
 | P09 away/quiet authority | `P09-posture-test.log` | `REGEN`; away expiry creates no landing and cannot land the expired head; quiet suppresses only routine notices | `tests/integration/posture.test.ts`; OC2 harness |
 | P10 direct-PR canary | `P10-direct-pr-live.log`, PR https://github.com/juicetin/firstmate-opencode2-fixtures/pull/17, final head/merge JSON, archive | `REGEN` on candidate using fixture authority only; prior PR is historical, not a new canary | `tests/integration/live-delivery.test.ts` with existing live-test opt-in; `JOINT` fixture execution |
 | P11 no-mistakes canary | `P11-no-mistakes-live.log`, run `01M9BT6Y5VGMDM0CNXZYQKGQ37`, PR https://github.com/juicetin/firstmate-opencode2-fixtures/pull/18 | `REGEN`; one run/gate/head through restart, publication, merge and cleanup | `tests/integration/live-pipeline.test.ts`; `JOINT` fixture execution |
 | P12 local-only canary | `P12-local-landing-test.log` | `REGEN`; dirty/moved-base/wrong-head refusal and exact-head landing | `tests/integration/local-landing.test.ts`, `landing.test.ts`; OC2 harness |
-| P13 native attention | `P13-native-attention.json`, `P13-device-test.log`, `P13-device/P13-registered-device-relay.json` | `REGEN` on candidate for native IDs/restart/service-gap recovery; B05 wording accepted separately; physical device hop is B06, not a hidden P13 pass | T13 native harness; B06 physical check is `JOINT` operator action |
+| P13 native attention | `P13-native-attention.json`, `P13-device-test.log`, `P13-device/P13-registered-device-relay.json` | `REGEN` on candidate for native IDs/restart/service-gap recovery; B05 wording accepted separately; physical device hop is B06, not a hidden P13 pass | Committed T13 rehearsal; B06 physical check is `JOINT` operator action |
 | P14 usage admission | Five quota fixtures, `P14-usage-admission-test.log`, `P14-restart-readback.json` | `REGEN`; low/exhausted/unknown/unmeasurable outcomes and unchanged provider/model/variant | `tests/integration/usage-admission.test.ts`; OC2 harness |
 | P15 secondmate bridge | `P15-joint-production/`, `P15-post-discovery/`, component suites; main fixed-adapter proof under `data/fm-peer-bridge-descriptor-contract/proof/` | `REGEN` as a complete real-client joint route on the exact candidate and merged main adapter; no seed/shim, no component-only substitution | `JOINT` only; commands below |
 | P16 queue/waiver boundary | `P16-live-policy.log`, empty ruleset readback, `P16-breakglass-test.log`, `P16-T09-proof/` | `REGEN`; OC2 refusal plus main-owned attended break-glass refusals and fixture success | `tests/integration/live-policy.test.ts` and main `tests/fm-breakglass-merge-tests.sh`; `JOINT` main authority |
-| P17 memory/review | `P17-memory.json`, `P17-maintenance-test.log`, `P17-review/` | `REGEN`; provenance/isolation/budget/decay and exact-worker feedback | `tests/integration/maintenance.test.ts`; OC2 harness |
+| P17 memory/review | `P17-memory.json`, `P17-maintenance-test.log`, `P17-review/` | `REGEN`; provenance/isolation/budget/decay and exact-worker feedback | Committed T13 rehearsal |
 | P18 exact-candidate custody | `release-acceptance-candidate.json`, `P18-candidate-custody.json`, `P18-release-compatibility.log` | `REGEN` after the tag: `0.3.0 -> 0.3.1` and rollback, both mismatch lists `[]` | `FIRSTMATE_UPGRADE_FROM=v0.3.0 FIRSTMATE_UPGRADE_TO=v0.3.1 npm run test:release`; OC2 release tooling, T13 owner acceptance |
-| P19 single writer/drift | `P19-switch-test.log`, `P19-switch/`, `P19-current-baseline.json`, `P19-current-drift.json` | `REGEN` against a fresh read-only live baseline immediately before the real freeze; old counts are drift observations only | T13 `r2-t13-rehearsal.test.ts` freeze/activation entry; `JOINT` main live-state access |
+| P19 single writer/drift | `P19-switch-test.log`, `P19-switch/`, `P19-current-baseline.json`, `P19-current-drift.json` | `REGEN` against a fresh read-only live baseline immediately before the real freeze; old counts are drift observations only | Committed T13 rehearsal for the isolated switch; `JOINT` for main live-state access and freeze |
 | P20 upstream retirement | None; explicitly out of scope for T13 run 2 | `REGEN` only after soak and T16, during captain-authorized T15 | `JOINT` main-only; see section 5 |
 
 ### Known T13 harness entry points
 
-Use the existing harnesses; do not build a parallel test system.
-
-The OC2 repository owns these repeatable entry points:
+Run the committed acceptance harnesses from the exact candidate:
 
 ```sh
+# Isolated T13: P02, P03, P04, P06, P07, P08, P13, P17, P19
+node --test tests/integration/t13-rehearsal.test.ts
+
+# Complete joint P15 route against the merged production adapter
+FIRSTMATE_PEER_EVIDENCE_DIR=/isolated/evidence/p15-production \
+  FIRSTMATE_PEER_BRIDGE_ADAPTER=/data/repos/firstmate/bin/fm-peer-bridge.sh \
+  node --test tests/integration/peer-bridge-production.test.ts
+
 # P15 deterministic fixture matrix (supporting evidence)
 FIRSTMATE_PEER_EVIDENCE_DIR=/isolated/evidence/p15-fixture \
   node --test tests/integration/peer-bridge.test.ts tests/integration/peer-tools.test.ts
@@ -95,26 +93,11 @@ FIRSTMATE_PEER_EVIDENCE_DIR=/isolated/evidence/p15-joint-contract \
   node --test tests/integration/peer-bridge-production-contract.test.ts
 ```
 
-The main-firstmate joint harness owns these run-2 entry names:
-
-- `tests/integration/r2-t13-rehearsal.test.ts` for the P02/P03/P04/P06/P13/P17/P19
-  isolated matrix, evidenced by `T13-rehearsal-test.log` and attempts 1-3;
-- `tests/integration/r2-p15-production.test.ts` for the real-client production
-  P15 path, evidenced by `P15-joint-production-test.log`;
-- `evidence/P15-post-discovery/r2-p15-post-discovery.test.ts` for post-discovery
-  component coverage only;
-- main `tests/fm-peer-bridge.test.sh` and
-  `data/fm-peer-bridge-descriptor-contract/proof/joint-oc2-v0.3.0.test.ts` for
-  the merged-adapter contract proof.
-
-The `r2-t13-rehearsal.test.ts` and `r2-p15-production.test.ts` names are
-present in run-2 logs, but those two source files are not in the OC2 release
-tree. The T13 run-3 main-firstmate owner must recover or retain the exact
-harness sources before running the matrix, record their SHA-256 values, and
-place them in the run-3 candidate test overlay. This is an explicit harness
-custody task, not permission to invent replacement coverage. The
-`r2-p15-post-discovery.test.ts` source is retained under the run-2 evidence
-directory and can be checksum-verified directly.
+`npm run test:integration` includes the isolated T13 rehearsal and skips production-adapter probes when `FIRSTMATE_PEER_BRIDGE_ADAPTER` is unset.
+The T13 owner records SHA-256 values for the executed candidate harnesses and helpers, adapter and library, and raw evidence in the run-3 manifest.
+The committed rehearsal uses a fixture for the legacy intake writer; main-firstmate still owns the live registry readback, freeze, migration and cutover checks.
+The run-2 logs and retained `r2-p15-post-discovery.test.ts` remain historical evidence.
+Main `tests/fm-peer-bridge.test.sh` and the fixed-adapter proof are supporting evidence for the adapter contract.
 
 ### Required real-client P15 route
 
@@ -500,11 +483,11 @@ T15 authority.
 | # | Owner | Dependency | Action, command/evidence | Done condition |
 |---|---|---|---|---|
 | 1 | OC2 | None | Merge this preparation branch through the normal PR path; retain `docs/release-v0.3.1-runbook.md`, this package, and the checksummed preparation evidence. | PR ready/non-draft, checks green; no tag, final artifact, live mutation, or parallel updater. |
-| 2 | main-firstmate | None | Merge the B08/B09/B10 descriptor/cascade fix for `pb_describe_one`, `op_describe`, and `op_cascade`; run `bash tests/fm-peer-bridge.test.sh`, ShellCheck, doc checks, and T07 affected suites. | Production adapter/library hashes change from the run-2 pre-fix values; B08-B10 regressions pass without relaxing the OC2 parser. |
+| 2 | main-firstmate | None | Verify the merged B08/B09/B10 descriptor/cascade fixes and resolve outstanding joint contract failures from the committed P15 harness; run `bash tests/fm-peer-bridge.test.sh`, ShellCheck, doc checks, and T07 affected suites. | Record exact production adapter/library hashes; B08-B10 regressions and P15 policy parity and reconcile pass with the strict identity and grant checks. |
 | 3 | main-firstmate | 2 | Re-run `data/fm-peer-bridge-descriptor-contract/proof/joint-oc2-v0.3.0.test.ts` against the exact merged adapter, not only the isolated fix worktree; retain adapter hashes and raw exchanges. | `joint-oc2-v0.3.0.log` equivalent passes on the merged adapter; list/route/cascade identities are exact. |
-| 4 | main-firstmate | 2 | Recover/retain the T13 `r2-t13-rehearsal.test.ts` and `r2-p15-production.test.ts` sources named by run-2 logs; hash them and the retained `r2-p15-post-discovery.test.ts`. | Run-3 harness overlay exists before T13 starts; no coverage is silently reconstructed or omitted. |
+| 4 | main-firstmate + OC2 | None | Verify that the selected candidate contains the committed [T13 rehearsal](../tests/integration/t13-rehearsal.test.ts) and [P15 production route](../tests/integration/peer-bridge-production.test.ts) and record their source hashes. | Run-3 evidence names the exact committed harness bytes and helpers. |
 | 5 | main-firstmate + OC2 | 1, 3, 4 | Select candidate commit `C`/tree `T` from merged `origin/main`; verify package `0.3.1`, ancestors `2b6cdd0` and `70ad82a`, clean tree, no existing tag/manifest. | Candidate identity record and pre-tag checks complete; joint P15 is still the blocker for tagging. |
-| 6 | main-firstmate + OC2 | 5 | Run the complete real-client P15 route against the merged production adapter and candidate `C`; use `peer-bridge-production-contract.test.ts`, `peer-bridge-joint.test.ts`, and the T13 production harness. | Discovery, admission, ack, reply, document, cascade, restart, slow/unreachable, profile isolation, owner transfer, and no-failover all pass; no descriptor seed; T13 owner accepts. **This is the joint P15 gate.** |
+| 6 | main-firstmate + OC2 | 5 | Run `peer-bridge-production.test.ts` against the merged production adapter and candidate `C`, plus the B01 and B08-B10 supporting probes. | Discovery, admission, ack, reply, document, cascade, restart, slow/unreachable, profile isolation, owner transfer, and no-failover all pass; no descriptor seed; T13 owner accepts. **This is the joint P15 gate.** |
 | 7 | main-firstmate | 6 | Tag exactly `C` as annotated `v0.3.1`; verify tag commit/tree; push only `refs/tags/v0.3.1` as specified in the release runbook. | Tag exists at `C`, not at a moved branch; no other tag/branch was pushed; no live switch is implied. |
 | 8 | main-firstmate | 7 | Build isolated `0.3.1` source/runtime archives, generate `release/v0.3.1.json`, verify it, and commit it on a separate reviewed manifest branch. | Manifest is byte-identical to generated output; both archives verify; manifest branch is ready/non-draft with checks green. |
 | 9 | OC2 | 8 | Run both `release:check` directions and both `release:verify` commands for `0.3.0` and `0.3.1`. | Both receipts show expected versions and `artifacts: verified`; unsupported pairs remain refused. |

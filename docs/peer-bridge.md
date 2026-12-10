@@ -126,10 +126,11 @@ eligible for the next reconcile request.
   `peer.doc.get` with that same pointer. A second fetch must match the first
   bytes/SHA-256 or return `doc_changed`.
 - **Reconcile:** owned (`owner=oc2`) peers only. Startup uses `replay=true`;
-  scheduled supervision uses the existing five-minute automation. Response
-  events/replies/escalations are persisted before the next request carries
-  their ack tokens. Event identity is `(peer, SHA-256(line), occurrence)`;
-  reply identity is `(corr, SHA-256(line))`.
+  scheduled supervision uses the existing five-minute automation.
+  OC2 validates the production response row against the requested peer and its exact recorded identity before consuming it.
+  The production adapter's correlated lines identify replies to check through the separately granted `peer.status` operation.
+  Events, verified replies, and inbox escalations are persisted before the next request returns their acknowledgement tokens.
+  Event identity is `(peer, SHA-256(line), occurrence)`; reply identity is `(corr, SHA-256(line))`.
 - **Memory cascade:** only curated project entries are sent, one deterministic
   operation per eligible peer, in parallel under one 90-second wall-clock
   bound. Operator memory is never included. Per-home `agent`, `direct`,

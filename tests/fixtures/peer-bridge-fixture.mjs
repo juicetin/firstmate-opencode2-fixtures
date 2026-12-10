@@ -186,7 +186,7 @@ async function probe(peer) {
     if (response.status === 404) return { state: "missing", server: "reachable" };
     if (!response.ok) return { state: "unknown", server: "unreachable" };
     const session = await response.json();
-    return { state: session?.time?.busy ? "busy" : "idle", server: "reachable" };
+    return { state: session?.data?.time?.busy ? "busy" : "idle", server: "reachable" };
   } catch {
     return { state: "unknown", server: "unreachable" };
   }

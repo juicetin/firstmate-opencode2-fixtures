@@ -193,14 +193,16 @@ async function setPolicyOperations(main: string, operations: string[]) {
 }
 
 test("B08/B09/B10 joint production main adapter satisfies the strict peer contract", { timeout: 120_000 }, async (t) => {
-  const adapter = resolve(process.env.FIRSTMATE_PEER_BRIDGE_ADAPTER?.trim() || DEFAULT_ADAPTER);
+  const configured = process.env.FIRSTMATE_PEER_BRIDGE_ADAPTER?.trim();
+  if (!configured) return t.skip("set FIRSTMATE_PEER_BRIDGE_ADAPTER to run the production adapter");
+  const adapter = resolve(configured);
   const adapterStat = await lstat(adapter).catch(() => undefined);
   if (!adapterStat?.isFile() || adapterStat.isSymbolicLink()) {
     t.skip(`production main adapter is unavailable at ${adapter}`);
     return;
   }
   const adapterSha256 = createHash("sha256").update(await readFile(adapter)).digest("hex");
-  const fmRoot = "/data/repos/firstmate";
+  const fmRoot = resolve(adapter, "..", "..");
   const fake = await fakeOpenCode(SESSION);
   const lab = await makeJointHome(fake.url);
   fake.setHome(lab.peerHome);

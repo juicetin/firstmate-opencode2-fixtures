@@ -172,6 +172,7 @@ export interface PeerReconcileResult {
     duplicates: number;
     replies: number;
     escalations: number;
+    inbox?: { state: "ring" | "retry" | "unknown" | "escalated"; record?: string; reason?: string; count?: number };
     error?: PeerError;
   }[];
   events: PeerEventRecord[];
@@ -324,6 +325,7 @@ export class PeerBridge {
   private readonly transport: PeerTransport;
   private readonly store: PeerRecordStore;
   private readonly records: Records;
+  private readonly serial: Serial;
   private readonly key: Uint8Array;
   private readonly keyID: string;
   private readonly now: () => number;
@@ -333,6 +335,7 @@ export class PeerBridge {
     this.transport = options.transport;
     this.store = new PeerRecordStore(options.records, options.serial);
     this.records = options.records;
+    this.serial = options.serial;
     this.key = options.key;
     this.keyID = options.keyID;
     this.now = options.now ?? Date.now;
@@ -926,7 +929,7 @@ export class PeerBridge {
         responseIdentity = this.parseIdentity(response.identity, input.peer);
         this.requireIdentity(descriptor, responseIdentity);
         delivery = this.parseDelivery(response.delivery);
-        reply = this.parseReply(response.reply);
+        reply = this.parseReply(response.reply, delivery?.corr);
         if (!delivery || !["admitted", "duplicate"].includes(delivery.state) || !delivery.corr) {
           throw new PeerBridgeError("unsupported_contract",
             "Successful admission requires a durable admitted state and corr.", { peer: input.peer, status: "error" });
@@ -1042,7 +1045,7 @@ export class PeerBridge {
     return { pointer, ...(bytes !== undefined && bytes >= 0 ? { bytes } : {}), ...(digest ? { sha256: digest } : {}) };
   }
 
-  private parseReply(value: unknown): PeerReply | undefined {
+  private parseReply(value: unknown, expectedCorr?: string): PeerReply | undefined {
     if (value === undefined) return undefined;
     const raw = object(value);
     const state = raw?.state;
@@ -1058,7 +1061,13 @@ export class PeerBridge {
     if (corr !== undefined && !validCorr(corr)) {
       throw new PeerBridgeError("unsupported_contract", "Peer reply correlation token is invalid.", { status: "error" });
     }
-    const resolvedVia = raw.resolved_via;
+    // Main labels a report posted through fm-secondmate-report.sh as "helper".
+    // It is still a correlated status-channel reply from the same peer.
+    const helperCorr = typeof raw.line === "string" ? /\[corr=([0-9a-f]{16})\]/.exec(raw.line)?.[1] : undefined;
+    const helperReport = raw.resolved_via === "helper" && state === "resolved" && typeof raw.line === "string" &&
+      helperCorr !== undefined && helperCorr === (expectedCorr ?? raw.corr) &&
+      /\((?:data\/[^()\s]+ )?via-helper(?: [^()]*)?\)$/.test(raw.line);
+    const resolvedVia = helperReport ? "status" : raw.resolved_via;
     if (resolvedVia !== undefined && resolvedVia !== "status" && resolvedVia !== "document") {
       throw new PeerBridgeError("unsupported_contract", "Peer reply resolution path is invalid.", { status: "error" });
     }
@@ -1209,16 +1218,17 @@ export class PeerBridge {
           }
         }
         const delivery = this.parseDelivery(response.delivery);
-        const reply = this.parseReply(response.reply);
+        const reply = this.parseReply(response.reply, input.corr ?? delivery?.corr ?? requestRecord?.corr);
         if ((response.status === "ok" || response.status === "duplicate") &&
           (!delivery || !["admitted", "duplicate"].includes(delivery.state))) {
           throw new PeerBridgeError("unsupported_contract", "Successful status requires a durable delivery state.", {
             peer, status: "error",
           });
         }
-        if (reply?.corr && input.corr && reply.corr !== input.corr) {
+        if (input.corr && ((reply?.corr && reply.corr !== input.corr) || (delivery?.corr && delivery.corr !== input.corr))) {
           throw new PeerBridgeError("identity_mismatch", "Status reply correlation does not match.", { peer });
         }
+        if (reply) result.reply = reply;
         resolvedCorr = reply?.corr ?? delivery?.corr ?? resolvedCorr;
         if (requestRecord) {
           const updated: PeerRequestRecord = {
@@ -1367,6 +1377,121 @@ export class PeerBridge {
     return result;
   }
 
+  private productionReconcileRow(response: PeerResponse, descriptor: PeerDescriptor) {
+    const { peer } = descriptor;
+    const invalid = (message: string) => new PeerBridgeError("unsupported_contract", message, { peer, status: "error" });
+    const rows = response.peers;
+    if (!Array.isArray(rows) || rows.length !== 1) throw invalid("Reconcile must return exactly the requested peer row.");
+    const row = object(rows[0]);
+    if (!row || row.peer !== peer || response.peer !== peer) {
+      throw new PeerBridgeError("identity_mismatch", "Reconcile row does not name the requested peer.", { peer });
+    }
+    if (!operationStatus(row.status)) throw invalid("Reconcile row is missing its operation status.");
+    if (row.error !== undefined) {
+      const error = object(row.error);
+      const code = error?.code ?? row.error;
+      if (!errorCode(code)) throw invalid("Reconcile row has an invalid error code.");
+      throw new PeerBridgeError(code, typeof error?.message === "string" ? this.redact(error.message) :
+        response.error?.code === code ? response.error.message ?? "Peer reconcile failed." : "Peer reconcile failed.",
+      { peer, status: row.status === "ok" || row.status === "duplicate" ? "unknown" : row.status,
+        retryable: error?.retryable === true || response.error?.retryable === true });
+    }
+    if ((row.status !== "ok" && row.status !== "duplicate") ||
+      (response.status !== "ok" && response.status !== "duplicate") || response.error) {
+      throw invalid("An unsuccessful reconcile row must carry its own error.");
+    }
+    this.requireIdentity(descriptor, this.parseIdentity(row.identity, peer));
+
+    const cursor = object(row.cursor);
+    if (!cursor || cursor.schema !== "fm.peer-cursor.v1" || cursor.peer !== peer) {
+      throw invalid("Reconcile cursor is not bound to the requested peer.");
+    }
+    if (row.cursor_ack !== null && !validCorr(row.cursor_ack)) throw invalid("Invalid reconcile cursor acknowledgement.");
+    if (!Array.isArray(row.events) || !Array.isArray(row.replies) || !Array.isArray(row.escalations)) {
+      throw invalid("Reconcile row must carry event, reply and escalation arrays.");
+    }
+    const corrLines = new Set<string>();
+    const keyedEscalations: { corr: string; line: string; source: "reply" }[] = [];
+    for (const value of row.events) {
+      const event = object(value);
+      const line = event?.line;
+      const occurrence = integer(event?.occurrence);
+      if (typeof line !== "string" || occurrence === undefined || occurrence < 1 ||
+        event?.line_sha256 !== sha256(line) || event?.event_id !== sha256(`${peer}\n${line}\n${occurrence}`) ||
+        (event?.corr !== undefined && !validCorr(event.corr))) {
+        throw invalid("Reconcile event has invalid line or replay identity.");
+      }
+      const keyedCorr = /^blocked \[key=pending-reply-([0-9a-f]{16})\](?: \[at=\d+\])?:/.exec(line)?.[1];
+      if (keyedCorr) keyedEscalations.push({ corr: keyedCorr, line, source: "reply" });
+      else if (validCorr(event.corr)) corrLines.add(event.corr);
+    }
+    const offeredReplies = new Set<string>();
+    for (const value of row.replies) {
+      const reply = object(value);
+      if (!validCorr(reply?.corr) || typeof reply?.line !== "string" ||
+        (reply.pointer !== undefined && typeof reply.pointer !== "string")) {
+        throw invalid("Reconcile reply is missing its correlation or status line.");
+      }
+      offeredReplies.add(reply.corr);
+    }
+    const escalations: { source: "reply" | "inbox"; line: string; corr?: string; ack?: string }[] = row.escalations.map((value) => {
+      const escalation = object(value);
+      if (!validCorr(escalation?.corr) || typeof escalation.line !== "string") {
+        throw invalid("Reconcile escalation is missing its correlation or status line.");
+      }
+      return { corr: escalation.corr, line: escalation.line, source: "reply" };
+    });
+
+    const inbox = object(row.inbox);
+    if (!inbox) throw invalid("Reconcile row must carry an inbox result.");
+    const state = inbox.state;
+    let inboxResult: PeerReconcileResult["peers"][number]["inbox"];
+    if (state === "ring" || state === "retry" || state === "unknown" || state === "escalated") {
+      const record = text(inbox.record, 4096);
+      const reason = text(inbox.reason, 512);
+      const count = typeof inbox.count === "string" && /^\d+$/.test(inbox.count) ? Number(inbox.count) : inbox.count;
+      if (state === "escalated") {
+        if (!record || !validCorr(inbox.ack) || !Number.isSafeInteger(count) || Number(count) < 0) {
+          throw invalid("Reconcile inbox escalation is missing its record, count or acknowledgement.");
+        }
+        escalations.push({ source: "inbox", line: `Peer inbox record ${record} is still unhandled after ${count} rings.`,
+          ack: inbox.ack });
+      } else if (inbox.ack !== undefined || ((state === "ring" || state === "retry") && !record)) {
+        throw invalid("Reconcile inbox action has an invalid record or acknowledgement.");
+      }
+      inboxResult = { state, record, reason, ...(typeof count === "number" ? { count } : {}) };
+    } else if (Object.keys(inbox).length) {
+      throw invalid("Unknown reconcile inbox action.");
+    }
+    return { cursor, ack: row.cursor_ack ?? undefined, events: row.events,
+      escalations: [...escalations, ...keyedEscalations], offeredReplies, corrLines, inbox: inboxResult };
+  }
+
+  private async confirmReconcileReplies(descriptor: PeerDescriptor,
+    batch: ReturnType<PeerBridge["productionReconcileRow"]>) {
+    const confirmed: PeerReplyRecord[] = [];
+    // Main's rows name correlated status lines but do not assert reply state.
+    // Use the independently granted status operation before resolving a request.
+    if (!descriptor.allowed_ops.includes("peer.status")) return confirmed;
+    const correlations = new Set([...batch.offeredReplies, ...batch.corrLines]);
+    for (const corr of correlations) {
+      const existing = await this.store.get<PeerReplyRecord>(`peer/replies/${corr}`);
+      if (existing?.state === "resolved") continue;
+      if (!batch.offeredReplies.has(corr) && (await this.requestByCorr(corr))?.peer !== descriptor.peer) continue;
+      const result = await this.status({ peer: descriptor.peer, corr });
+      if (result.status !== "ok" && result.status !== "duplicate") {
+        throw new PeerBridgeError(result.error?.code ?? "unsupported_contract",
+          result.error?.message ?? "Could not verify the state of a correlated reconcile reply.",
+          { peer: descriptor.peer, status: result.status, retryable: result.error?.retryable });
+      }
+      const saved = await this.store.get<PeerReplyRecord>(`peer/replies/${corr}`);
+      if (saved?.peer === descriptor.peer && saved.state === "resolved" && saved.revision !== existing?.revision) {
+        confirmed.push(saved);
+      }
+    }
+    return confirmed;
+  }
+
   private async reconcilePeer(peer: string, replay: boolean) {
     const descriptor = await this.descriptor(peer);
     if (descriptor.owner !== "oc2") {
@@ -1386,6 +1511,8 @@ export class PeerBridge {
     let replyCount = 0;
     const newAcks = new Set<string>();
     let candidate: PeerCursorRecord["candidate"];
+    let committedCursor = response.committed_cursor;
+    let inbox: PeerReconcileResult["peers"][number]["inbox"];
     let protocolOK = false;
 
     if (response.status === "ok" || response.status === "duplicate" || response.status === "unknown") {
@@ -1395,7 +1522,8 @@ export class PeerBridge {
           throw new PeerBridgeError("identity_mismatch", "Reconcile response peer does not match.", { peer });
         }
         if (response.identity !== undefined) this.requireIdentity(descriptor, this.parseIdentity(response.identity, peer));
-        const rawEvents = response.events;
+        const production = response.peers === undefined ? undefined : this.productionReconcileRow(response, descriptor);
+        const rawEvents = production ? production.events : response.events;
         if (rawEvents !== undefined && !Array.isArray(rawEvents)) {
           throw new PeerBridgeError("unsupported_contract", "Reconcile events must be an array.", { peer, status: "error" });
         }
@@ -1429,7 +1557,12 @@ export class PeerBridge {
           else events.push(saved.event);
           for (const token of ackTokens) newAcks.add(token);
         }
-        const rawReplies = response.replies;
+        if (production) {
+          replies.push(...await this.confirmReconcileReplies(descriptor, production));
+          replyCount += replies.length;
+          inbox = production.inbox;
+        }
+        const rawReplies = production ? undefined : response.replies;
         if (rawReplies !== undefined && !Array.isArray(rawReplies)) {
           throw new PeerBridgeError("unsupported_contract", "Reconcile replies must be an array.", { peer, status: "error" });
         }
@@ -1465,7 +1598,7 @@ export class PeerBridge {
             if (token) newAcks.add(token);
           }
         }
-        const rawEscalations = response.escalations;
+        const rawEscalations = production ? production.escalations : response.escalations;
         if (rawEscalations !== undefined && !Array.isArray(rawEscalations)) {
           throw new PeerBridgeError("unsupported_contract", "Reconcile escalations must be an array.", { peer, status: "error" });
         }
@@ -1483,6 +1616,11 @@ export class PeerBridge {
             ? raw.id : peerEventID(peer, `escalation:${source}:${corr ?? ""}:${line}`, 0);
           const document = this.parseDocumentOffer(raw.document);
           const ackTokens = [text(raw.ack, 512), text(raw.ack_token, 512)].filter((token): token is string => !!token);
+          if (production && corr) {
+            const reply = await this.store.get<PeerReplyRecord>(`peer/replies/${corr}`);
+            // A batch can include the escalation and the late reply together.
+            if (reply && (reply.peer !== peer || reply.state === "resolved")) continue;
+          }
           const saved = await this.saveEvent({
             id: identity,
             peer,
@@ -1499,19 +1637,20 @@ export class PeerBridge {
           else escalations.push(saved.event);
           for (const token of ackTokens) newAcks.add(token);
         }
-        const cursorEntries = this.parseCursorEntries(response.cursors);
-        const ownCursor = cursorEntries.find((entry) => entry.peer === peer) ??
+        const cursorEntries = production ? [] : this.parseCursorEntries(response.cursors);
+        const ownCursor = production ?? cursorEntries.find((entry) => entry.peer === peer) ??
           (response.cursor !== undefined ? { peer, cursor: response.cursor,
             ack: text(response.ack, 512) ?? text(response.ack_token, 512) } : undefined);
         if (ownCursor) {
-          candidate = { cursor: ownCursor.cursor, ...(ownCursor.ack ? { ack: ownCursor.ack } : {}), receivedAt: this.now() };
+          if (production && !ownCursor.ack) committedCursor = ownCursor.cursor;
+          else candidate = { cursor: ownCursor.cursor, ...(ownCursor.ack ? { ack: ownCursor.ack } : {}), receivedAt: this.now() };
           if (ownCursor.ack) newAcks.add(ownCursor.ack);
         }
       } catch (error) {
         const failure = error instanceof PeerBridgeError ? error : new PeerBridgeError(
           "unsupported_contract", error instanceof Error ? error.message : String(error), { status: "error", peer });
         if (failure.code === "identity_mismatch") await this.updateIdentityError(peer, failure.toJSON());
-        return { peer, status: "error" as PeerStatus, events, replies, escalations, error: failure.toJSON(), duplicates, replyCount };
+        return { peer, status: failure.status, events, replies, escalations, error: failure.toJSON(), duplicates, replyCount };
       }
     }
 
@@ -1524,7 +1663,7 @@ export class PeerBridge {
       for (const token of newAcks) if (!pending.includes(token)) pending.push(token);
       return record<PeerCursorRecord>({
         peer,
-        cursor: response.committed_cursor ?? (protocolOK ? current?.candidate?.cursor ?? current?.cursor : current?.cursor),
+        cursor: committedCursor ?? (protocolOK ? current?.candidate?.cursor ?? current?.cursor : current?.cursor),
         candidate: candidate ?? (protocolOK ? undefined : current?.candidate),
         pendingAcks: pending,
         updatedAt: this.now(),
@@ -1539,6 +1678,7 @@ export class PeerBridge {
       escalations,
       duplicates,
       replyCount,
+      inbox,
       error: response.error,
     };
   }
@@ -1574,7 +1714,7 @@ export class PeerBridge {
     const escalations: PeerEventRecord[] = [];
     const results = await Promise.all([...new Set(owned)].sort().map(async (peer) => {
       try {
-        return { peer, result: await this.reconcilePeer(peer, replay) };
+        return { peer, result: await this.serial.run(`peer-reconcile:${peer}`, () => this.reconcilePeer(peer, replay)) };
       } catch (error) {
         const failure = error instanceof PeerBridgeError ? error : new PeerBridgeError(
           "internal", error instanceof Error ? error.message : String(error), { peer, retryable: true });
@@ -1585,6 +1725,7 @@ export class PeerBridge {
       if (result) {
         peers.push({ peer, status: result.status, events: result.events.length, duplicates: result.duplicates,
           replies: result.replyCount, escalations: result.escalations.length,
+          ...(result.inbox ? { inbox: result.inbox } : {}),
           ...(result.error ? { error: result.error } : {}) });
         events.push(...result.events);
         replies.push(...result.replies);

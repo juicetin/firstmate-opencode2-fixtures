@@ -83,4 +83,4 @@ Cross-home and secondmate captain-call routing remains outside this contract.
 - no inferred import of an intake hold;
 - report promotion, visual-review import, and teardown gating.
 
-`tests/integration/fleet.test.ts` drives the public tools on a real OpenCode service and proves that an active hold, an exact answer, and empty/non-empty completion attestations survive service restarts and remain visible in `fleet_status`, `fleet_captain_status`, and `fleet_ahoy`.
+`tests/integration/t13-rehearsal.test.ts` drives the public tools on a real OpenCode service and proves that an active hold, an exact answer, and empty/non-empty completion attestations survive service restarts and remain visible in `fleet_status`, `fleet_captain_status`, and `fleet_ahoy`.

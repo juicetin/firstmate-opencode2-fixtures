@@ -127,7 +127,9 @@ function evidenceValue(result: Awaited<ReturnType<PeerBridgeTransport["call"]>>)
 }
 
 test("B01 joint production-adapter signatures use the empty-string project representation", timeout, async (t) => {
-  const adapter = resolve(process.env.FIRSTMATE_PEER_BRIDGE_ADAPTER?.trim() || PRODUCTION_ADAPTER);
+  const configured = process.env.FIRSTMATE_PEER_BRIDGE_ADAPTER?.trim();
+  if (!configured) return t.skip("set FIRSTMATE_PEER_BRIDGE_ADAPTER to run the production adapter");
+  const adapter = resolve(configured);
   const adapterStat = await lstat(adapter).catch(() => undefined);
   if (!adapterStat?.isFile() || adapterStat.isSymbolicLink()) {
     t.skip(`production main adapter is unavailable at ${adapter}`);

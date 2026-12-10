@@ -6,7 +6,7 @@ import { fleetHarness, makeRepo } from "./fleet-harness.ts";
 const upstream = "git@github.com:BlackBeltTechnology/pi-agent-dashboard.git";
 const fork = "git@github.com:juicetin/pi-agent-dashboard.git";
 
-test("P04 registration matrix records local-only, fork and worktreeRoot policy without mutating live projects", { timeout: 120_000 }, async (t) => {
+test("T13 P04: project registry policy and refusals on isolated repositories", { timeout: 120_000 }, async (t) => {
   const harness = await fleetHarness(t);
   const { lab, call, approve } = harness;
   const roots = {
@@ -95,6 +95,14 @@ test("P04 registration matrix records local-only, fork and worktreeRoot policy w
   const registered = (await call("fleet_status")).projects as Record<string, unknown>[];
   const byKey = new Map(registered.map((project) => [project.key, project]));
   assert.deepEqual([...byKey.keys()].sort(), Object.keys(policies).sort());
+  for (const { key, root, base, mode, forge, capacity } of Object.values(policies)) {
+    const recorded = byKey.get(key)!;
+    assert.deepEqual(
+      { root: recorded.root, base: recorded.base, mode: recorded.mode, forge: recorded.forge, capacity: recorded.capacity },
+      { root, base, mode, forge, capacity },
+      key,
+    );
+  }
   assert.equal(byKey.get("lawy-agent-tool-gateway")!.worktreeRoot, ".worktrees");
   assert.deepEqual(byKey.get("pi-agent-dashboard")!.pushRemote, { name: "fork", url: fork });
   assert.equal(byKey.get("pi-agent-dashboard")!.origin, upstream);
@@ -105,7 +113,8 @@ test("P04 registration matrix records local-only, fork and worktreeRoot policy w
   assert.equal(byKey.get("firstmate")!.mode, "local-only");
   assert.equal(byKey.get("firstmate")!.forge, "none");
 
-  // P04 negative cases: unsupported forge bindings and malformed policy fail before a form exists.
+  const pending = (await call("fleet_ahoy")).open;
+  // Unsupported bindings and malformed policies must not open a decision.
   const badForge = await call("fleet_project", {
     ...base, key: "bad-forge", root: roots.corto, mode: "direct-PR", forge: "github",
     origin: "git@bitbucket.org:docorto/corto-design-tokens.git",
@@ -128,4 +137,7 @@ test("P04 registration matrix records local-only, fork and worktreeRoot policy w
     ...base, key: "bad-existing-root", root: badRootRepo, mode: "local-only", forge: "none", worktreeRoot: ".worktrees",
   });
   assert.match(String(badExistingRoot.failure), /physical directory/);
+  assert.deepEqual((await call("fleet_ahoy")).open, pending);
+  assert.deepEqual((await call("fleet_status")).projects, registered);
+  t.diagnostic(JSON.stringify({ registered, refusals: [badForge, badLocal, badRoot, badExistingRoot] }));
 });

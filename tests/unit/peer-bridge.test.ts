@@ -11,6 +11,7 @@ import {
   peerKeyID,
   peerSignatureMaterial,
   payloadHash,
+  sha256,
   signPeerRequest,
   verifyPeerSignature,
 } from "../../src/domain/peer-bridge-contract.ts";
@@ -369,6 +370,108 @@ function raceSafeRecords() {
   };
   return { records, data };
 }
+
+test("production reconcile records verified replies and inbox alerts before acknowledging either batch", async () => {
+  const { records, data } = raceSafeRecords();
+  const peer = "peer-a";
+  const identity = {
+    home: "/tmp/peer-a", home_key: "local:/tmp/peer-a", parent: "local:/tmp/main",
+    server: { profile: "desktop", url: "http://127.0.0.1:4096", session: "ses_peera" },
+  };
+  const corr = "1".repeat(16);
+  const cursorAck = "2".repeat(16);
+  const inboxAck = "3".repeat(16);
+  const line = `done [corr=${corr}]: verified (via-helper)`;
+  const cursor = { schema: "fm.peer-cursor.v1", peer };
+  let rounds = 0;
+  const bridge = new PeerBridge({
+    liaisonID: "ses_liaison", key: Buffer.alloc(32, 4), keyID: "fixture", records, serial: new Serial(),
+    transport: {
+      async call(request) {
+        const envelope = { schema: PEER_SCHEMA, request_id: request.request_id, op: request.op, status: "ok", peer };
+        let response: unknown;
+        if (request.op === "peer.describe") {
+          response = { ...envelope, identity, owner: "oc2", projects: ["app"],
+            allowed_ops: ["peer.describe", "peer.status", "peer.reconcile"] };
+        } else if (request.op === "peer.status") {
+          assert.equal(request.payload.corr, corr);
+          response = { ...envelope, identity, delivery: { state: "admitted", worker_ack: "acknowledged", corr },
+            reply: { state: "resolved", line, resolved_via: "helper" } };
+        } else {
+          assert.equal(request.op, "peer.reconcile");
+          rounds++;
+          const first = rounds === 1;
+          assert.deepEqual(request.payload.ack, first ? [] : rounds === 2 ? [inboxAck, cursorAck] : []);
+          if (!first) {
+            assert.ok(data.has(`peer/replies/${corr}`));
+            assert.equal((await records.list("peer/events/peer-a/")).length, 2);
+          }
+          response = { ...envelope, peers: [{
+            peer, status: "ok", identity, cursor, cursor_ack: first ? cursorAck : null,
+            events: first ? [{ line, corr, line_sha256: sha256(line), occurrence: 1, event_id: sha256(`${peer}\n${line}\n1`) }] : [],
+            replies: first ? [{ corr, line, pointer: "" }] : [], escalations: [],
+            inbox: first ? { state: "escalated", record: "/tmp/main/state/peer-a.inbox/001.msg", count: "3", ack: inboxAck } : {},
+          }] };
+        }
+        return { ok: true, response, raw: "", durationMs: 1 };
+      },
+    },
+  });
+  const first = await bridge.reconcile({ peer });
+  assert.equal(first.status, "ok", JSON.stringify(first.errors));
+  assert.equal(first.replies[0]?.corr, corr);
+  assert.equal(first.replies[0]?.resolvedVia, "status");
+  assert.equal(first.escalations[0]?.escalation?.source, "inbox");
+  assert.equal(first.peers[0]?.inbox?.count, 3);
+  for (let run = 0; run < 2; run++) {
+    const replay = await bridge.reconcile({ peer, replay: true });
+    assert.equal(replay.status, "ok", JSON.stringify(replay.errors));
+    assert.deepEqual([replay.events, replay.replies, replay.escalations], [[], [], []]);
+  }
+  assert.equal(rounds, 3);
+});
+
+test("production reconcile refuses malformed, foreign, or failed rows before writing or acknowledging their events", async () => {
+  const peer = "peer-a";
+  const identity = {
+    home: "/tmp/peer-a", home_key: "local:/tmp/peer-a", parent: "local:/tmp/main",
+    server: { profile: "desktop", url: "http://127.0.0.1:4096", session: "ses_peera" },
+  };
+  const cases = [
+    { row: { peer: "peer-b" }, code: "identity_mismatch" },
+    { row: { identity: { ...identity, server: { ...identity.server, session: "ses_peerb" } } }, code: "identity_mismatch" },
+    { row: { status: "unknown", error: "home_unavailable", identity: undefined }, code: "home_unavailable" },
+    { row: { cursor: { schema: "fm.peer-cursor.v1", peer: "peer-b" } }, code: "unsupported_contract" },
+    { row: { cursor_ack: "malformed" }, code: "unsupported_contract" },
+    { row: { events: [{ line: "fixture", occurrence: 1, event_id: "bad", line_sha256: sha256("fixture") }] },
+      code: "unsupported_contract" },
+  ];
+  for (const { row, code } of cases) {
+    const { records, data } = raceSafeRecords();
+    const bridge = new PeerBridge({
+      liaisonID: "ses_liaison", key: Buffer.alloc(32, 4), keyID: "fixture", records, serial: new Serial(),
+      transport: {
+        async call(request) {
+          const envelope = { schema: PEER_SCHEMA, request_id: request.request_id, op: request.op, status: "ok", peer };
+          if (request.op === "peer.describe") {
+            return { ok: true, response: { ...envelope, identity, owner: "oc2", allowed_ops: ["peer.reconcile"] },
+              raw: "", durationMs: 1 };
+          }
+          assert.equal(request.op, "peer.reconcile");
+          assert.deepEqual(request.payload.ack, []);
+          return { ok: true, response: { ...envelope, peers: [{
+            peer, identity, status: "ok", cursor: { schema: "fm.peer-cursor.v1", peer }, cursor_ack: "1".repeat(16),
+            events: [], replies: [], escalations: [], inbox: {}, ...row,
+          }] }, raw: "", durationMs: 1 };
+        },
+      },
+    });
+    const result = await bridge.reconcile({ peer });
+    assert.equal(result.status, "unknown");
+    assert.equal(result.peers[0]?.error?.code, code, JSON.stringify(result));
+    assert.ok(![...data.keys()].some((key) => /peer\/(?:cursors|events|replies)\//.test(key)));
+  }
+});
 
 test("concurrent memory cascades for the same cascade ID do not duplicate peer work", async () => {
   const { records, data } = raceSafeRecords();

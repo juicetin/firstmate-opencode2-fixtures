@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createECDH, randomUUID } from "node:crypto";
+import { createECDH, createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpsServer } from "node:https";
 import { join } from "node:path";
@@ -35,7 +35,7 @@ async function action(client: OpenCodeClient, sessionID: string, name: string, a
   }, 12_000);
 }
 
-test("one neutral liaison operates two real OpenCode projects across restart", { timeout: 150_000 }, async (t) => {
+test("T13 P02/P03/P06/P07/P08/P13: neutral liaison, durable work and native supervision", { timeout: 180_000 }, async (t) => {
   const lab = await fixture();
   const provider = await modelFixture();
   let server: Awaited<ReturnType<typeof lab.start>> | undefined;
@@ -186,6 +186,11 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
   try {
     const liaison = await client.session.create({ id: parentID, location: { directory: neutral }, agent: "liaison", model });
     assert.equal(liaison.id, parentID);
+    assert.equal(liaison.location.directory, neutral);
+    assert.ok(liaison.parentID == null);
+    assert.throws(() => execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: neutral, env: lab.env, stdio: "pipe",
+    }), { status: 128 });
     const phone = createECDH("prime256v1");
     phone.generateKeys();
     await client.experimental.push.device.register({
@@ -272,6 +277,7 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     const queued = await call("fleet_intake", {
       ...plan, slug: "queued", project: "release", dependencies: [scout.id], intent: "Inspect the recovered fixture file.",
     });
+    assert.match(String((await call("fleet_dispatch", { id: queued.id })).failure), /dependencies are not complete/);
     await call("fleet_captain_complete", { origin: scout.id, none: true });
     const waiting = await call("fleet_dispatch", { id: queued.id });
     assert.equal(waiting.reason, "Project capacity", JSON.stringify(waiting));
@@ -285,6 +291,7 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     const captainGate = await call("fleet_intake", {
       ...plan, slug: "captain-gate", project: "release", intent: "Wait for the captain's release decision.",
     });
+    assert.equal(new Set([ship.id, scout.id, queued.id, captainOrigin.id, captainGate.id]).size, 5);
     const held = await call("fleet_captain_hold", {
       id: captainGate.id, reason: "Should the fixture release proceed? A: yes. B: no.", origin: captainOrigin.id,
     });
@@ -328,6 +335,11 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     assert.notEqual(server.owner.pid, beforeRestart.pid);
     t.diagnostic(JSON.stringify({ privateRegistration: server.registration, beforeRestart, afterRestart: server.owner, plugin }));
     client = server.client;
+    const identity = ({ id, parentID, projectID, location }: typeof liaison) => ({ id, parentID, projectID, location });
+    for (const beforeRestart of [liaison, shipSession, scoutSession]) {
+      assert.deepEqual(identity(await client.session.get({ sessionID: beforeRestart.id })), identity(beforeRestart));
+    }
+    assert.deepEqual((await call("fleet_status", { id: queued.id })).dependencies, [scout.id]);
     await call("fleet_reconcile");
     const afterRestart = await call("fleet_attention", { state: "all" });
     const afterHeartbeat = afterRestart.heartbeat as { freshness: string; lastGap?: unknown };
@@ -367,13 +379,14 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     assert.deepEqual((attested.entries as { id: string }[]).map(({ id }) => id), [captainGate.id]);
     assert.equal((await call("fleet_captain_verify", { origin: captainOrigin.id })).ok, true);
     const answerWords = "A: yes, after the restart check.";
-    await call("fleet_captain_answer", { id: captainGate.id, text: answerWords, source: "captain chat" });
+    await call("fleet_captain_release", { id: captainGate.id, text: answerWords, source: "captain chat" });
     const answered = await call("fleet_captain_status");
     assert.equal((answered.calls as { id: string }[]).some(({ id }) => id === captainGate.id), false);
     const outcome = (answered.outcomes as { id: string; answer?: string; mode: string }[])
       .find(({ id }) => id === captainGate.id);
     assert.equal(outcome?.answer, answerWords, "the exact answer survives restart");
-    assert.equal(outcome?.mode, "answered");
+    assert.equal(outcome?.mode, "released");
+    assert.equal((await call("fleet_status", { id: captainGate.id })).status, "queued");
     assert.equal((await call("fleet_captain_verify", { origin: captainOrigin.id })).ok, true);
     await call("fleet_captain_complete", { origin: captainOrigin.id, none: true });
     const empty = await call("fleet_captain_verify", { origin: captainOrigin.id });
@@ -393,9 +406,13 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     const persistedDetail = await call("fleet_status", { id: captainGate.id });
     assert.equal((persistedDetail.captain as { resolutions: { text: string }[] }).resolutions[0]?.text, answerWords);
     await call("fleet_captain_complete", { origin: scout.id, none: true });
-    const promoted = await approve(await call("fleet_promote", {
+    const promotion = await call("fleet_promote", {
       scout: scout.id, slug: "from-report", intent: "FIRSTMATE_FLEET_SHIP: implement the report's recommendation.", authority: "Operator authorized promotion.",
-    }));
+    });
+    assert.equal(promotion.state, "pending");
+    const beforeApproval = (await call("fleet_status")).tasks as { slug: string }[];
+    assert.ok(!beforeApproval.some(({ slug }) => slug === "from-report"));
+    const promoted = await approve(promotion);
     const promotedID = (promoted.operation as { task: { id: string } }).task.id;
     assert.equal((await call("fleet_status", { id: promotedID })).promotedFrom, scout.id);
     const implementation = await call("fleet_dispatch", { id: promotedID });
@@ -421,9 +438,11 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     });
     const superviseTwice = async () => {
       for (let run = 0; run < 2; run++) {
+        const before = await client.experimental.automation.get({ automationID: automation.id });
         await client.experimental.automation.run({ automationID: automation.id });
         await eventually(async () => {
           const current = await client.experimental.automation.get({ automationID: automation.id });
+          assert.ok(current.runCount > before.runCount, "the current supervision run must fire");
           assert.equal(current.lastOutcome, "fired", current.lastOutput);
         });
       }
@@ -452,7 +471,14 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     assert.match(failedRecord.body, /A check failed on the published head/);
     assert.equal((await observed()).filter((event) => event.type === "plugin" && event.id === failedRecord.id).length, 1);
     assert.ok(relayRequests.length > relayBeforeFailure, "the isolated phone relay received the failed-check push");
+    await server.stop();
+    server = await lab.start(environment, neutral);
+    client = server.client;
     await superviseTwice();
+    assert.equal(await alertsFor("A check failed"), 1);
+    const restartedAttention = await call("fleet_attention", { state: "active", kind: "failed-check" });
+    assert.deepEqual((restartedAttention.entries as { id: string; subject: string }[])
+      .filter(({ subject }) => subject === promotedID).map(({ id }) => id), [failedRecord.id]);
     assert.equal((await observed()).filter((event) => event.type === "plugin" && event.id === failedRecord.id).length, 1,
       "repeated supervision and restart reuse the same native notification id");
     await writeFile(forge, JSON.stringify({ ...published, pull: { ...published.pull, state: "closed" } }));
@@ -477,6 +503,7 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     assert.equal(landed.status, "cleaned", JSON.stringify(landed));
     assert.ok((await client.session.get({ sessionID: String(ship.id) })).time.archived);
     assert.ok((await client.session.get({ sessionID: String(scout.id) })).time.archived);
+    assert.equal((await call("fleet_status", { id: scout.id })).report, before.report);
     assert.ok(!(await client.worktree.list({ projectID: shipSession.projectID })).some(({ directory }) => directory === a.worktree));
     const transcript = await client.session.context({ sessionID: parentID });
     const wakeCount = (id: unknown) => transcript.filter((message) => message.type === "user" &&
@@ -506,6 +533,20 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
       const state = await call("fleet_status", { id: exact });
       assert.equal(state.status, "stale");
     });
+    const staleAttention = async () => {
+      const { entries } = await call("fleet_attention", { state: "active", kind: "worker-stale" });
+      return (entries as { id: string; subject: string }[]).filter(({ subject }) => subject === exact).map(({ id }) => id);
+    };
+    const staleIDs = await eventually(async () => {
+      const ids = await staleAttention();
+      assert.equal(ids.length, 1);
+      return ids;
+    });
+    await server.stop();
+    server = await lab.start(environment, neutral);
+    client = server.client;
+    await superviseTwice();
+    assert.deepEqual(await staleAttention(), staleIDs);
     await approve(await call("fleet_recover_worker", { id: exact }));
     const recovered = await client.session.get({ sessionID: exact });
     assert.equal(recovered.parentID, parentID);
@@ -535,7 +576,8 @@ if (args[1].startsWith("/repos/example/other/pulls?")) {
     t.diagnostic(JSON.stringify({ firstAdmissionMs, secondAdmissionMs, statusMs, steerMs,
       shipEventToNoticeMs: await noticeMs(ship.id), scoutEventToNoticeMs: await noticeMs(scout.id),
       liaison: parentID, ship: { id: ship.id, project: shipSession.projectID, head: landed.landedHead, status: landed.status },
-      scout: { id: scout.id, project: scoutSession.projectID, report: after.report, promotedID } }));
+      scout: { id: scout.id, project: scoutSession.projectID, report: after.report,
+        reportSha256: createHash("sha256").update(String(after.report)).digest("hex"), promotedID } }));
   } catch (error) {
     const log = await server.logs();
     t.diagnostic(log.split("\n").filter((line) => /plugin|firstmate fleet|error/i.test(line)).slice(-35).join("\n").slice(-14_000));

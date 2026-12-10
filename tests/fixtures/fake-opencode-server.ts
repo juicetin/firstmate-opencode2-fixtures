@@ -6,6 +6,7 @@ export interface FakeOpenCodeOptions {
   sessions: string[];
   busy?: boolean;
   missing?: boolean;
+  directories?: Record<string, string>;
 }
 
 export interface FakeOpenCodeLog {
@@ -27,11 +28,12 @@ export async function startFakeOpenCode(options: FakeOpenCodeOptions) {
   let available = true;
   let busy = options.busy === true;
   let missing = options.missing === true;
+  let failureDelayMs = 0;
   const server = createServer((req, res) => {
     const path = req.url ?? "/";
     const session = /^\/api\/session\/([^/]+)/.exec(path)?.[1];
     const entry: FakeOpenCodeLog = { at: Date.now(), profile: options.profile, method: req.method ?? "GET", path, session };
-    if (/\/context(?:$|\?)|\/messages?(?:$|\?)/.test(path)) {
+    if (/\/(?:context|messages?|transcript)(?:[/?]|$)/.test(path)) {
       entry.violation = "transcript/context/message endpoint";
       violations.push(entry);
       requests.push(entry);
@@ -40,32 +42,41 @@ export async function startFakeOpenCode(options: FakeOpenCodeOptions) {
       return;
     }
     requests.push(entry);
-    if (!available) {
-      res.writeHead(503, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "fixture profile unavailable" }));
+    if (req.method === "GET" && path === "/api/info") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ version: "2.4.5" }));
+      return;
+    }
+    if (!available || failureDelayMs > 0) {
+      const fail = () => res.writeHead(503, { "content-type": "application/json" })
+        .end(JSON.stringify({ error: "fixture profile unavailable" }));
+      if (failureDelayMs) setTimeout(fail, failureDelayMs);
+      else fail();
       return;
     }
     if (req.method === "GET" && session && /^\/api\/session\/[^/]+$/.test(path)) {
       if (missing || !options.sessions.includes(session)) {
         res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ name: "SessionNotFoundError", data: { sessionID: session } }));
+        res.end(JSON.stringify({ _tag: "SessionNotFoundError", sessionID: session }));
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({
+      res.end(JSON.stringify({ data: {
         id: session,
+        location: { directory: options.directories?.[session] },
+        parentID: null,
         time: { created: 1, updated: 2, ...(busy ? { busy: 2 } : { idle: 2 }) },
-      }));
+      } }));
       return;
     }
     if (req.method === "POST" && session && /^\/api\/session\/[^/]+\/prompt$/.test(path)) {
       if (!options.sessions.includes(session) || missing) {
         res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ name: "SessionNotFoundError", data: { sessionID: session } }));
+        res.end(JSON.stringify({ _tag: "SessionNotFoundError", sessionID: session }));
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end("{}");
+      res.end(JSON.stringify({ data: { sessionID: session, id: `msg_${requests.length}` } }));
       return;
     }
     res.writeHead(404, { "content-type": "application/json" });
@@ -89,6 +100,7 @@ export async function startFakeOpenCode(options: FakeOpenCodeOptions) {
     setAvailable(value: boolean) { available = value; },
     setBusy(value: boolean) { busy = value; },
     setMissing(value: boolean) { missing = value; },
+    delayFailure(ms: number) { failureDelayMs = ms; },
     stop: () => new Promise<void>((resolve) => {
       server.closeAllConnections();
       server.close(() => resolve());
